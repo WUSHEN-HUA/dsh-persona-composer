@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Persona composer",
+    "description": "Builds a persona from reusable blocks and independently toggleable clauses, layers it across global, project, and session scopes with four built-in injection modes, and previews the composed prompt that reaches the next model step; configure it in the Persona composer panel in Settings, and saved changes apply on the next model step.",
+    "detail": "docs/DETAIL.md"
+  }
+}

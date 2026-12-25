@@ -1,0 +1,806 @@
+// 界面交互测试：用 react-test-renderer 渲染真实的 lib/client.js，并把 window.fetch
+// 桥接到真实宿主的 HTTP handler 上。每个用例断言的是「点了哪 → 发了什么请求 →
+// 落盘的 store 变成什么 → 界面刷新成什么」。
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import {
+  loadClient, zhT, startHost, installFetch, settle, mount, textOf,
+  oneByText, allByLabel, press, change, check, h, React,
+} from './helpers/client-harness.js'
+import { createDefaultStore, saveBlock, SOFT_TEXT } from '../lib/model.js'
+
+const { mod } = await loadClient()
+const T = mod.__test
+const t = zhT(mod)
+const API = '/api/persona-composer'
+
+// ── 小工具 ──────────────────────────────────────────────────────────────────
+
+function cls(node) {
+  return typeof node.props.className === 'string' ? node.props.className.split(/\s+/) : []
+}
+
+/** 可见面板（每个 tab 一个，隐藏的也在树里，必须限定范围查）。 */
+function panel(root, id) {
+  const found = root.findAll((n) => n.type === 'div' && n.props.id === 'pc-panel-' + id)
+  assert.equal(found.length, 1, '找不到面板 ' + id)
+  return found[0]
+}
+
+function oneButton(scope, text) {
+  return oneByText(scope, text, 'button')
+}
+
+function buttons(scope, text) {
+  return scope.findAll((n) => n.type === 'button' && textOf(n) === text)
+}
+
+function labels(scope, label) {
+  return scope.findAll((n) => typeof n.type === 'string' && n.props['aria-label'] === label)
+}
+
+function oneLabel(scope, label) {
+  const found = labels(scope, label)
+  assert.equal(found.length, 1, '期望恰好一个 aria-label 为「' + label + '」的元素，实际 ' + found.length + ' 个')
+  return found[0]
+}
+
+function stateNode(scope) {
+  const found = scope.findAll((n) => n.type === 'span' && n.props.role === 'status' && cls(n).includes('pc-state'))
+  assert.equal(found.length, 1)
+  return found[0]
+}
+
+function notice(root, kind) {
+  return root.findAll((n) => n.type === 'div' && cls(n).includes('pc-box') && cls(n).includes(kind))
+}
+
+/** 编排页里标题为 title 的板块行（div.pc-block）。 */
+function composeRow(scope, title) {
+  const rows = scope.findAll((n) => n.type === 'div' && cls(n).includes('pc-block'))
+  const found = rows.filter((row) => {
+    const titles = row.findAll((x) => x.type === 'span' && cls(x).includes('pc-blocktitle'))
+    return titles.length === 1 && textOf(titles[0]) === title
+  })
+  assert.equal(found.length, 1, '板块行「' + title + '」数量 ' + found.length)
+  return found[0]
+}
+
+/** 带文字说明的 label.pc-check 里的 checkbox（合并开关等）。 */
+function checkboxByText(scope, text) {
+  const found = scope.findAll((n) => n.type === 'label' && cls(n).includes('pc-check') && textOf(n).trim() === text)
+  assert.equal(found.length, 1, '复选框「' + text + '」数量 ' + found.length)
+  const inputs = found[0].findAll((n) => n.type === 'input' && n.props.type === 'checkbox')
+  assert.equal(inputs.length, 1)
+  return inputs[0]
+}
+
+function modeRows(scope) {
+  return scope.findAll((n) => n.type === 'div' && cls(n).includes('pc-blockrow'))
+}
+
+function modeRow(scope, title) {
+  const found = modeRows(scope).filter((row) => {
+    const titles = row.findAll((x) => x.type === 'span' && cls(x).includes('pc-blocktitle'))
+    return titles.length === 1 && textOf(titles[0]) === title
+  })
+  assert.equal(found.length, 1, '模式页板块行「' + title + '」数量 ' + found.length)
+  return found[0]
+}
+
+function includedRows(scope) {
+  return modeRows(scope).filter((row) => row.findAll((b) => b.type === 'button' && textOf(b) === t('modes.remove')).length > 0)
+}
+
+function includedTitles(scope) {
+  return includedRows(scope).map((row) => textOf(row.findAll((x) => x.type === 'span' && cls(x).includes('pc-blocktitle'))[0]))
+}
+
+function disk(host) {
+  return JSON.parse(readFileSync(host.statePath, 'utf8'))
+}
+
+function posts(host) {
+  return host.requests.filter((r) => r.method === 'POST').map((r) => r.body)
+}
+
+async function openApp(ctx, host) {
+  installFetch(ctx, host.fetch)
+  return mount(ctx, h(T.App, { t }))
+}
+
+async function openTab(root, id) {
+  const tab = root.findAll((n) => n.type === 'button' && n.props.role === 'tab' && n.props.id === 'pc-tab-' + id)
+  assert.equal(tab.length, 1, '找不到标签页 ' + id)
+  await press(tab[0])
+  return panel(root, id)
+}
+
+/** 两个自定义板块（角色卡 / 备忘），内置板块保持空。 */
+function seededStore() {
+  let store = createDefaultStore()
+  store = saveBlock(store, {
+    title: '角色卡', description: '自定义的角色设定',
+    clauses: [
+      { text: '回答前先复述对方的请求。' },
+      { text: '涉及金额时同时给出计算过程。', enabled: false },
+    ],
+  }).store
+  store = saveBlock(store, { title: '备忘', clauses: [{ text: '不确定时先说明不确定。' }] }).store
+  return store
+}
+
+/** 让「个性」内置板块带一条条例，并从预设绑定到 mode-lite；用来验证预览。 */
+function previewStore() {
+  let store = createDefaultStore()
+  store = saveBlock(store, { id: 'personality', title: '个性', clauses: [{ text: '回答前先复述对方的请求。' }] }).store
+  store.presets['p-alpha'] = { modeId: 'mode-lite' }
+  return store
+}
+
+// ── 壳与加载 ────────────────────────────────────────────────────────────────
+
+test('App 首次加载：GET /state，标题与五个标签页，默认只激活编排页，不请求预览', async (ctx) => {
+  const host = startHost(ctx, { store: seededStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+
+  assert.equal(host.requests.length, 1)
+  assert.deepEqual({ method: host.requests[0].method, url: host.requests[0].url }, { method: 'GET', url: API + '/state' })
+  oneByText(root, t('title'), 'h1')
+  const tabs = root.findAll((n) => n.type === 'button' && n.props.role === 'tab')
+  assert.deepEqual(tabs.map((x) => textOf(x)), ['编排', '板块', '模式', '预设', '预览'])
+  assert.deepEqual(tabs.map((x) => x.props['aria-selected']), ['true', 'false', 'false', 'false', 'false'])
+  for (const id of ['compose', 'blocks', 'modes', 'presets', 'preview']) {
+    const p = panel(root, id)
+    assert.equal(p.props.hidden, id !== 'compose', id + ' 的 hidden')
+    assert.equal(p.props['aria-labelledby'], 'pc-tab-' + id)
+    assert.equal(tabs.find((x) => x.props.id === 'pc-tab-' + id).props['aria-controls'], 'pc-panel-' + id)
+  }
+  const p = panel(root, 'compose')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.equal(textOf(stateNode(p)), t('clean'))
+  assert.equal(oneButton(p, t('compose.save')).props.disabled, true)
+  assert.equal(host.requests.some((r) => r.url.includes('/preview')), false)
+  assert.equal(notice(root, 'ok').length + notice(root, 'err').length, 0)
+})
+
+test('读取失败时显示错误与重试；重试成功后恢复界面', async (ctx) => {
+  const host = startHost(ctx, { store: createDefaultStore() })
+  let fail = true
+  installFetch(ctx, (url, init) => {
+    if (fail) return Promise.reject(new Error('网络断了'))
+    return host.fetch(url, init)
+  })
+  const renderer = await mount(ctx, h(T.App, { t }))
+  const root = renderer.root
+  const alert = root.findAll((n) => n.type === 'div' && n.props.role === 'alert')
+  assert.equal(alert.length, 1)
+  assert.ok(textOf(alert[0]).includes(t('loadError') + '网络断了'))
+  assert.equal(root.findAll((n) => n.type === 'button' && n.props.role === 'tab').length, 0)
+
+  fail = false
+  await press(oneButton(root, t('retry')))
+  assert.equal(root.findAll((n) => n.type === 'div' && n.props.role === 'alert').length, 0)
+  oneByText(root, t('title'), 'h1')
+  assert.equal(root.findAll((n) => n.type === 'button' && n.props.role === 'tab').length, 5)
+  assert.equal(host.requests.length, 1)
+})
+
+// ── 编排页 ──────────────────────────────────────────────────────────────────
+
+test('编排·全局层：排除板块、追加板块、关闭条例 → 保存 saveScope 并落盘，状态回到干净', async (ctx) => {
+  const store0 = seededStore()
+  const card = store0.blocks.find((b) => b.title === '角色卡')
+  const host = startHost(ctx, { store: store0 })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+
+  let p = panel(root, 'compose')
+  assert.equal(oneLabel(p, t('compose.mode')).props.value, 'mode-work')
+
+  // 排除模式内的「个性」
+  await check(oneLabel(panel(root, 'compose'), '个性'), false)
+  p = panel(root, 'compose')
+  assert.equal(oneLabel(p, '个性').props.checked, false)
+  oneByText(composeRow(p, '个性'), t('compose.excludedBadge'), 'span')
+  assert.equal(stateNode(p).props.className, 'pc-state dirty')
+  assert.equal(textOf(stateNode(p)), t('dirty'))
+  assert.equal(oneButton(p, t('compose.save')).props.disabled, false)
+
+  // 追加自定义板块「角色卡」
+  await check(oneLabel(p, '角色卡'), true)
+  p = panel(root, 'compose')
+  assert.equal(oneLabel(p, '角色卡').props.checked, true)
+  oneByText(composeRow(p, '角色卡'), t('compose.addedBadge'), 'span')
+
+  // 展开它的两条条例：第二条在模板里停用，不可勾选；第一条可以在本层关掉
+  await press(oneButton(composeRow(p, '角色卡'), t('compose.expand', { n: 2 })))
+  p = panel(root, 'compose')
+  const first = oneLabel(p, card.clauses[0].text)
+  const second = oneLabel(p, card.clauses[1].text)
+  assert.equal(first.props.checked, true)
+  assert.equal(first.props.disabled, false)
+  assert.equal(second.props.checked, false)
+  assert.equal(second.props.disabled, true)
+  oneByText(composeRow(p, '角色卡'), t('compose.templateOff'), 'span')
+  assert.equal(buttons(composeRow(p, '角色卡'), t('compose.collapse', { n: 2 })).length, 1)
+
+  await check(oneLabel(p, card.clauses[0].text), false)
+  p = panel(root, 'compose')
+  assert.equal(oneLabel(p, card.clauses[0].text).props.checked, false)
+  assert.equal(stateNode(p).props.className, 'pc-state dirty')
+
+  // 保存
+  await press(oneButton(panel(root, 'compose'), t('compose.save')))
+  assert.deepEqual(posts(host), [{
+    action: 'saveScope',
+    target: { kind: 'global' },
+    scope: { modeId: 'mode-work', added: [card.id], removed: ['personality'], clausesOff: [card.clauses[0].id] },
+  }])
+  assert.deepEqual(disk(host).global, {
+    modeId: 'mode-work', added: [card.id], removed: ['personality'], clausesOff: [card.clauses[0].id],
+  })
+  const ok = notice(root, 'ok')
+  assert.equal(ok.length, 1)
+  assert.ok(textOf(ok[0]).includes(t('compose.saved')))
+  const postIndex = host.requests.findIndex((r) => r.method === 'POST')
+  assert.ok(host.requests.slice(postIndex + 1).some((r) => r.method === 'GET' && r.url === API + '/state'), '保存后应重新拉取 state')
+  p = panel(root, 'compose')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.equal(textOf(stateNode(p)), t('clean'))
+  assert.equal(oneButton(p, t('compose.save')).props.disabled, true)
+  // 草稿保留已保存的选择
+  assert.equal(oneLabel(p, '个性').props.checked, false)
+  assert.equal(oneLabel(p, '角色卡').props.checked, true)
+
+  // 关闭提示条
+  await press(oneButton(root, t('dismiss')))
+  assert.equal(notice(root, 'ok').length, 0)
+})
+
+test('编排·项目层：选择项目、切模式、叠加全局层、保存、按全局层填写、二次确认清空', async (ctx) => {
+  const key = T.pathKey('C:\\work\\proj')
+  const host = startHost(ctx, { store: seededStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+
+  await press(oneButton(panel(root, 'compose'), t('scope.project')))
+  let p = panel(root, 'compose')
+  oneByText(p, t('compose.projectNeeded'), 'p')
+  assert.equal(labels(p, t('compose.mode')).length, 0)
+
+  await change(oneLabel(p, t('scope.project')), key)
+  p = panel(root, 'compose')
+  assert.equal(oneLabel(p, t('compose.mode')).props.value, '__none__')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.equal(oneButton(p, t('compose.save')).props.disabled, true)
+
+  await change(oneLabel(p, t('compose.mode')), 'mode-lite')
+  p = panel(root, 'compose')
+  assert.equal(oneLabel(p, t('compose.mode')).props.value, 'mode-lite')
+  // 项目层没有「叠加项目层」，只有「叠加全局层」
+  assert.equal(labels(p, t('compose.mergeProject')).length, 0)
+  assert.equal(checkboxByText(p, t('compose.mergeGlobal')).props.checked, false)
+  await check(checkboxByText(p, t('compose.mergeGlobal')), true)
+  p = panel(root, 'compose')
+  assert.equal(checkboxByText(p, t('compose.mergeGlobal')).props.checked, true)
+  assert.equal(stateNode(p).props.className, 'pc-state dirty')
+
+  await press(oneButton(p, t('compose.save')))
+  assert.deepEqual(posts(host), [{
+    action: 'saveScope',
+    target: { kind: 'project', key, cwd: 'C:\\work\\proj' },
+    scope: { modeId: 'mode-lite', added: [], removed: [], clausesOff: [], merge: { project: false, global: true } },
+  }])
+  assert.deepEqual(disk(host).projects[key], {
+    cwd: 'C:\\work\\proj', modeId: 'mode-lite', added: [], removed: [], clausesOff: [], merge: { project: false, global: true },
+  })
+  assert.equal(notice(root, 'ok').length, 1)
+  p = panel(root, 'compose')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+
+  // 按全局层填写：只改草稿，模式跟全局一致（mode-work），合并开关保持不动，且变为未保存
+  await press(oneButton(p, t('compose.fillGlobal')))
+  p = panel(root, 'compose')
+  assert.equal(oneLabel(p, t('compose.mode')).props.value, 'mode-work')
+  assert.equal(checkboxByText(p, t('compose.mergeGlobal')).props.checked, true)
+  assert.equal(stateNode(p).props.className, 'pc-state dirty')
+  assert.equal(posts(host).length, 1, '按全局层填写不应发请求')
+
+  // 清空此层：第一次点只是亮出确认，点取消不生效
+  await press(oneButton(p, t('compose.clear')))
+  p = panel(root, 'compose')
+  assert.equal(buttons(p, t('compose.clear')).length, 1)
+  await press(oneButton(p, t('cancel')))
+  p = panel(root, 'compose')
+  assert.equal(buttons(p, t('confirmDelete')).length, 0)
+  assert.equal(posts(host).length, 1)
+
+  await press(oneButton(p, t('compose.clear')))
+  await press(oneButton(panel(root, 'compose'), t('compose.clear')))
+  assert.deepEqual(posts(host)[1], {
+    action: 'clearScope',
+    target: { kind: 'project', key, cwd: 'C:\\work\\proj' },
+  })
+  assert.equal(Object.hasOwn(disk(host).projects, key), false)
+  p = panel(root, 'compose')
+  assert.ok(textOf(notice(root, 'ok')[0]).includes(t('compose.cleared')))
+  // store 刷新后草稿重置为空层
+  assert.equal(oneLabel(p, t('compose.mode')).props.value, '__none__')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+})
+
+test('编排·项目层：手动输入目录，空目录只提示不发请求，载入后可以保存', async (ctx) => {
+  const host = startHost(ctx, { store: seededStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+
+  await press(oneButton(panel(root, 'compose'), t('scope.project')))
+  let p = panel(root, 'compose')
+  await change(oneLabel(p, t('scope.project')), '__custom__')
+  p = panel(root, 'compose')
+  const input = oneLabel(p, t('compose.custom'))
+  assert.equal(input.props.value, '')
+  await press(oneButton(p, t('compose.loadCwd')))
+  // 空目录：错误提示，仍没有编辑器，也没有 POST
+  assert.equal(posts(host).length, 0)
+  assert.equal(notice(root, 'err').length, 1)
+  assert.ok(textOf(notice(root, 'err')[0]).includes(t('compose.projectNeeded')))
+  p = panel(root, 'compose')
+  assert.equal(labels(p, t('compose.mode')).length, 0)
+
+  const raw = 'D:\\MyWork\\App'
+  await change(oneLabel(p, t('compose.custom')), raw)
+  p = panel(root, 'compose')
+  await press(oneButton(p, t('compose.loadCwd')))
+  p = panel(root, 'compose')
+  assert.equal(oneLabel(p, t('compose.mode')).props.value, '__none__')
+  await change(oneLabel(p, t('compose.mode')), 'mode-lite')
+  p = panel(root, 'compose')
+  await press(oneButton(p, t('compose.save')))
+  const expectedKey = T.pathKey(raw)
+  assert.equal(expectedKey, 'd:/mywork/app')
+  assert.deepEqual(posts(host), [{
+    action: 'saveScope',
+    target: { kind: 'project', key: expectedKey, cwd: raw },
+    scope: { modeId: 'mode-lite', added: [], removed: [], clausesOff: [], merge: { project: false, global: false } },
+  }])
+  assert.equal(disk(host).projects[expectedKey].cwd, raw)
+  assert.equal(notice(root, 'ok').length, 1)
+  assert.equal(notice(root, 'err').length, 0)
+})
+
+test('编排·会话层：选择存活会话、同时叠加项目层与全局层并保存', async (ctx) => {
+  const host = startHost(ctx, { store: seededStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+
+  await press(oneButton(panel(root, 'compose'), t('scope.session')))
+  let p = panel(root, 'compose')
+  await change(oneLabel(p, t('compose.session')), 's-live')
+  p = panel(root, 'compose')
+  assert.equal(oneLabel(p, t('compose.mode')).props.value, '__none__')
+  assert.equal(checkboxByText(p, t('compose.mergeProject')).props.checked, false)
+  assert.equal(checkboxByText(p, t('compose.mergeGlobal')).props.checked, false)
+
+  await change(oneLabel(p, t('compose.mode')), 'mode-roleplay')
+  p = panel(root, 'compose')
+  await check(checkboxByText(p, t('compose.mergeProject')), true)
+  p = panel(root, 'compose')
+  await check(checkboxByText(p, t('compose.mergeGlobal')), true)
+  p = panel(root, 'compose')
+  assert.equal(checkboxByText(p, t('compose.mergeProject')).props.checked, true)
+  assert.equal(checkboxByText(p, t('compose.mergeGlobal')).props.checked, true)
+  await press(oneButton(p, t('compose.save')))
+  assert.deepEqual(posts(host), [{
+    action: 'saveScope',
+    target: { kind: 'session', sessionId: 's-live' },
+    scope: { modeId: 'mode-roleplay', added: [], removed: [], clausesOff: [], merge: { project: true, global: true } },
+  }])
+  assert.deepEqual(disk(host).sessions['s-live'], {
+    modeId: 'mode-roleplay', added: [], removed: [], clausesOff: [], merge: { project: true, global: true },
+  })
+  assert.equal(notice(root, 'ok').length, 1)
+  assert.equal(stateNode(panel(root, 'compose')).props.className, 'pc-state clean')
+})
+
+test('编排·孤儿会话：列出失效会话配置并移除，归档数量有提示', async (ctx) => {
+  const store = createDefaultStore()
+  store.sessions['s-ghost'] = { modeId: 'mode-lite', added: [], removed: [], clausesOff: [], merge: { project: false, global: false } }
+  const host = startHost(ctx, { store, archived: ['s-arch'] })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  let p = panel(root, 'compose')
+  oneByText(p, t('compose.orphanTitle'), 'h3')
+  assert.equal(p.findAll((n) => n.type === 'code' && textOf(n) === 's-ghost').length, 1)
+  oneByText(p, t('compose.archivedCount', { n: 1 }), 'p')
+
+  await press(oneButton(p, t('compose.remove')))
+  assert.deepEqual(posts(host), [{ action: 'removeSession', sessionId: 's-ghost' }])
+  assert.equal(Object.hasOwn(disk(host).sessions, 's-ghost'), false)
+  assert.ok(textOf(notice(root, 'ok')[0]).includes(t('compose.orphanRemoved')))
+  p = panel(root, 'compose')
+  assert.equal(p.findAll((n) => n.type === 'section' && cls(n).includes('pc-orphans')).length, 0)
+})
+
+// ── 板块页 ──────────────────────────────────────────────────────────────────
+
+test('板块页：新建、校验空标题/空条例、编辑条例、启停、排序、保存、删除', async (ctx) => {
+  const host = startHost(ctx, { store: seededStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  await openTab(root, 'blocks')
+  let p = panel(root, 'blocks')
+  oneByText(p, t('blocks.pick'), 'p')
+
+  await press(oneButton(p, t('blocks.new')))
+  p = panel(root, 'blocks')
+  oneByText(p, t('blocks.newTitle'), 'h3')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  // 空标题：前端直接拦截，不发请求
+  await press(oneButton(p, t('blocks.save')))
+  assert.equal(posts(host).length, 0)
+  assert.equal(notice(root, 'err').length, 1)
+  assert.ok(textOf(notice(root, 'err')[0]).includes(t('blocks.titleRequired')))
+
+  await change(oneLabel(p, t('blocks.name')), '测试板块')
+  await change(oneLabel(p, t('blocks.desc')), '测试说明')
+  p = panel(root, 'blocks')
+  assert.equal(oneLabel(p, t('blocks.name')).props.value, '测试板块')
+  assert.equal(oneLabel(p, t('blocks.desc')).props.value, '测试说明')
+  assert.equal(stateNode(p).props.className, 'pc-state dirty')
+
+  // 添加两条空条例 → 保存被空条例拦截
+  await press(oneButton(p, t('blocks.addClause')))
+  p = panel(root, 'blocks')
+  await press(oneButton(p, t('blocks.addClause')))
+  p = panel(root, 'blocks')
+  assert.equal(labels(p, t('blocks.clauses', { n: 1 })).length, 1)
+  assert.equal(labels(p, t('blocks.clauses', { n: 2 })).length, 1)
+  await press(oneButton(p, t('blocks.save')))
+  assert.equal(posts(host).length, 0)
+  assert.ok(textOf(notice(root, 'err')[0]).includes(t('blocks.emptyClause')))
+
+  await change(oneLabel(p, t('blocks.clauses', { n: 1 })), '甲条例')
+  await change(oneLabel(p, t('blocks.clauses', { n: 2 })), '乙条例')
+  p = panel(root, 'blocks')
+  const clauseRows = (scope) => scope.findAll((x) => x.type === 'div' && cls(x).includes('pc-clause-edit'))
+  const checkboxes = (row) => row.findAll((x) => x.type === 'input' && x.props.type === 'checkbox')
+  // 第二条取消「模板启用」
+  await check(checkboxes(clauseRows(p)[1])[0], false)
+  p = panel(root, 'blocks')
+  assert.equal(checkboxes(clauseRows(p)[1])[0].props.checked, false)
+  assert.ok(cls(clauseRows(p)[1]).includes('is-off'))
+
+  // 排序：第二条上移 → 顺序互换；再把第一条下移 → 还原
+  await press(allByLabel(p, t('blocks.upClause'))[1])
+  p = panel(root, 'blocks')
+  assert.equal(oneLabel(p, t('blocks.clauses', { n: 1 })).props.value, '乙条例')
+  assert.equal(oneLabel(p, t('blocks.clauses', { n: 2 })).props.value, '甲条例')
+  // 禁用状态跟着条例走：排在第一的是被停用的「乙条例」
+  assert.equal(checkboxes(clauseRows(p)[0])[0].props.checked, false)
+  await press(allByLabel(p, t('blocks.downClause'))[0])
+  p = panel(root, 'blocks')
+  assert.equal(oneLabel(p, t('blocks.clauses', { n: 1 })).props.value, '甲条例')
+  assert.equal(oneLabel(p, t('blocks.clauses', { n: 2 })).props.value, '乙条例')
+  assert.ok(cls(clauseRows(p)[1]).includes('is-off'))
+
+  // 保存新板块
+  await press(oneButton(p, t('blocks.save')))
+  assert.deepEqual(posts(host), [{
+    action: 'saveBlock',
+    input: {
+      title: '测试板块', description: '测试说明',
+      clauses: [{ text: '甲条例', enabled: true }, { text: '乙条例', enabled: false }],
+    },
+  }])
+  const saved = disk(host).blocks.find((b) => b.title === '测试板块')
+  assert.ok(saved && /^blk-/.test(saved.id))
+  assert.equal(saved.builtin, false)
+  assert.equal(saved.description, '测试说明')
+  assert.deepEqual(saved.clauses.map((c) => ({ text: c.text, enabled: c.enabled })), [
+    { text: '甲条例', enabled: true }, { text: '乙条例', enabled: false },
+  ])
+  assert.ok(textOf(notice(root, 'ok')[0]).includes(t('blocks.saved')))
+  p = panel(root, 'blocks')
+  oneByText(p, '测试板块', 'h3')
+  assert.equal(p.findAll((n) => n.type === 'button' && n.props.role === 'listitem' && textOf(n) === '测试板块').length, 1)
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.equal(oneButton(p, t('blocks.save')).props.disabled, true)
+
+  // 自定义板块：两段式确认后删除
+  await press(oneButton(p, t('blocks.delete')))
+  p = panel(root, 'blocks')
+  assert.equal(oneButton(p, t('confirmDelete')).props.className, 'pc-btn danger')
+  await press(oneButton(p, t('cancel')))
+  p = panel(root, 'blocks')
+  assert.equal(buttons(p, t('confirmDelete')).length, 0)
+  await press(oneButton(p, t('blocks.delete')))
+  await press(oneButton(panel(root, 'blocks'), t('confirmDelete')))
+  assert.deepEqual(posts(host)[1], { action: 'deleteBlock', id: saved.id })
+  assert.equal(disk(host).blocks.some((b) => b.id === saved.id), false)
+  assert.ok(textOf(notice(root, 'ok')[0]).includes(t('blocks.deleted')))
+  p = panel(root, 'blocks')
+  oneByText(p, t('blocks.pick'), 'p')
+  assert.equal(p.findAll((n) => n.type === 'button' && n.props.role === 'listitem' && textOf(n) === '测试板块').length, 0)
+
+  // 内置板块可以选中编辑，但没有删除按钮
+  const soul = p.findAll((n) => n.type === 'button' && n.props.role === 'listitem' && textOf(n).startsWith('Soul'))
+  assert.equal(soul.length, 1)
+  await press(soul[0])
+  p = panel(root, 'blocks')
+  assert.equal(oneLabel(p, t('blocks.name')).props.value, 'Soul')
+  assert.equal(buttons(p, t('blocks.delete')).length, 0)
+})
+
+test('板块页：删除空条例后可以正常保存', async (ctx) => {
+  const host = startHost(ctx, { store: createDefaultStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  await openTab(root, 'blocks')
+  let p = panel(root, 'blocks')
+  await press(oneButton(p, t('blocks.new')))
+  p = panel(root, 'blocks')
+  await change(oneLabel(p, t('blocks.name')), '空壳板块')
+  p = panel(root, 'blocks')
+  await press(oneButton(p, t('blocks.addClause')))
+  p = panel(root, 'blocks')
+  await press(oneButton(p, t('blocks.save')))
+  assert.equal(posts(host).length, 0)
+  assert.ok(textOf(notice(root, 'err')[0]).includes(t('blocks.emptyClause')))
+  p = panel(root, 'blocks')
+  await press(oneButton(p, t('blocks.removeClause')))
+  p = panel(root, 'blocks')
+  assert.equal(labels(p, t('blocks.clauses', { n: 1 })).length, 0)
+  await press(oneButton(p, t('blocks.save')))
+  assert.deepEqual(posts(host), [{ action: 'saveBlock', input: { title: '空壳板块', description: '', clauses: [] } }])
+  const saved = disk(host).blocks.find((b) => b.title === '空壳板块')
+  assert.ok(saved)
+  assert.deepEqual(saved.clauses, [])
+  assert.equal(notice(root, 'ok').length, 1)
+})
+
+// ── 模式页 ──────────────────────────────────────────────────────────────────
+
+test('模式页：新建、空名拦截、重名报宿主错误、添加并排序板块、保存、删除、恢复内置默认', async (ctx) => {
+  const store0 = seededStore()
+  const card = store0.blocks.find((b) => b.title === '角色卡')
+  // 先改坏内置「工作模式」的板块，后面验证「恢复默认板块」
+  store0.modes = store0.modes.map((m) => (m.id === 'mode-work' ? { ...m, blocks: ['soul'] } : m))
+  const host = startHost(ctx, { store: store0 })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  await openTab(root, 'modes')
+  let p = panel(root, 'modes')
+
+  await press(oneButton(p, t('modes.new')))
+  p = panel(root, 'modes')
+  oneByText(p, t('modes.newTitle'), 'h3')
+  oneByText(p, t('modes.includedEmpty'), 'p')
+  // 空名称：前端拦截
+  await press(oneButton(p, t('modes.save')))
+  assert.equal(posts(host).length, 0)
+  assert.ok(textOf(notice(root, 'err')[0]).includes(t('modes.nameRequired')))
+
+  // 重名：由宿主拒绝，界面显示 alert
+  await change(oneLabel(p, t('modes.name')), '工作模式')
+  p = panel(root, 'modes')
+  await press(oneButton(p, t('modes.save')))
+  assert.equal(posts(host).length, 1)
+  assert.equal(posts(host)[0].action, 'saveMode')
+  assert.equal(disk(host).modes.length, 4)
+  const alert = notice(root, 'err')
+  assert.equal(alert.length, 1)
+  assert.ok(textOf(alert[0]).includes('已有同名的注入模式，换一个名字吧。'))
+
+  // 改成合法名称并添加两个板块
+  await change(oneLabel(p, t('modes.name')), '测试模式')
+  p = panel(root, 'modes')
+  await change(oneLabel(p, t('modes.desc')), '说明文字')
+  p = panel(root, 'modes')
+  await press(oneButton(modeRow(p, 'Soul'), t('modes.add')))
+  p = panel(root, 'modes')
+  await press(oneButton(modeRow(p, '角色卡'), t('modes.add')))
+  p = panel(root, 'modes')
+  assert.deepEqual(includedTitles(p), ['Soul', '角色卡'])
+  assert.equal(stateNode(p).props.className, 'pc-state dirty')
+
+  // 把 Soul 下移 → 角色卡在前
+  await press(includedRows(p)[0].findAll((b) => b.type === 'button' && b.props['aria-label'] === t('modes.down'))[0])
+  p = panel(root, 'modes')
+  assert.deepEqual(includedTitles(p), ['角色卡', 'Soul'])
+  // 上移第一行被禁用、下移最后一行被禁用
+  const rows2 = includedRows(p)
+  assert.equal(rows2[0].findAll((b) => b.type === 'button' && b.props['aria-label'] === t('modes.up'))[0].props.disabled, true)
+  assert.equal(rows2[1].findAll((b) => b.type === 'button' && b.props['aria-label'] === t('modes.down'))[0].props.disabled, true)
+
+  await press(oneButton(p, t('modes.save')))
+  assert.equal(posts(host)[1].action, 'saveMode')
+  assert.deepEqual(posts(host)[1].input, { name: '测试模式', description: '说明文字', blocks: [card.id, 'soul'] })
+  const created = disk(host).modes.find((m) => m.name === '测试模式')
+  assert.ok(created)
+  assert.equal(created.builtin, false)
+  assert.deepEqual(created.blocks, [card.id, 'soul'])
+  assert.ok(textOf(notice(root, 'ok')[0]).includes(t('modes.saved')))
+  p = panel(root, 'modes')
+  oneByText(p, '测试模式', 'h3')
+  assert.equal(p.findAll((n) => n.type === 'button' && n.props.role === 'listitem' && textOf(n) === '测试模式').length, 1)
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+
+  // 删除自定义模式：两段式确认
+  await press(oneButton(p, t('modes.delete')))
+  p = panel(root, 'modes')
+  assert.equal(oneButton(p, t('confirmDelete')).props.className, 'pc-btn danger')
+  await press(oneButton(p, t('confirmDelete')))
+  assert.deepEqual(posts(host)[2], { action: 'deleteMode', id: created.id })
+  assert.equal(disk(host).modes.some((m) => m.id === created.id), false)
+  assert.ok(textOf(notice(root, 'ok')[0]).includes(t('modes.deleted')))
+  p = panel(root, 'modes')
+  assert.equal(p.findAll((n) => n.type === 'button' && n.props.role === 'listitem' && textOf(n) === '测试模式').length, 0)
+  assert.equal(labels(p, t('modes.name')).length, 0)
+
+  // 内置模式：恢复默认板块
+  const work = p.findAll((n) => n.type === 'button' && n.props.role === 'listitem' && textOf(n) === '工作模式内置')
+  assert.equal(work.length, 1)
+  await press(work[0])
+  p = panel(root, 'modes')
+  assert.deepEqual(includedTitles(p), ['Soul'])
+  await press(oneButton(p, t('modes.reset')))
+  assert.deepEqual(posts(host)[3], { action: 'resetBuiltinMode', id: 'mode-work' })
+  assert.deepEqual(disk(host).modes.find((m) => m.id === 'mode-work').blocks, ['soul', 'identity', 'personality', 'user', 'conduct'])
+  assert.ok(textOf(notice(root, 'ok')[0]).includes(t('modes.resetDone')))
+  p = panel(root, 'modes')
+  assert.deepEqual(includedTitles(p), ['Soul', '身份', '个性', '用户', '守则'])
+  // 内置模式没有「删除模式」按钮
+  assert.equal(buttons(p, t('modes.delete')).length, 0)
+})
+
+// ── 预设页 ──────────────────────────────────────────────────────────────────
+
+test('预设页：绑定预设到模式立即保存，改回「跟随全局层」清掉绑定', async (ctx) => {
+  const host = startHost(ctx, {
+    store: seededStore(),
+    presets: [{ id: 'p-alpha', name: 'Alpha', description: '测试预设' }, { id: 'p-beta', name: 'Beta' }],
+  })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  const p = await openTab(root, 'presets')
+  oneByText(p, 'Alpha', 'div')
+  oneByText(p, 'p-alpha', 'code')
+  oneByText(p, '测试预设', 'p')
+  oneByText(p, 'Beta', 'div')
+  assert.equal(p.findAll((n) => cls(n).includes('pc-state')).length, 0)
+
+  const alphaLabel = 'Alpha — ' + t('presets.columnMode')
+  let select = oneLabel(panel(root, 'presets'), alphaLabel)
+  assert.equal(select.props.value, '')
+  const optionValues = select.findAll((n) => n.type === 'option').map((o) => o.props.value)
+  assert.deepEqual(optionValues, ['', 'mode-work', 'mode-lite', 'mode-roleplay', 'mode-custom'])
+  assert.equal(oneLabel(panel(root, 'presets'), 'Beta — ' + t('presets.columnMode')).props.value, '')
+
+  await change(oneLabel(p, alphaLabel), 'mode-lite')
+  assert.deepEqual(posts(host), [{ action: 'savePreset', presetId: 'p-alpha', modeId: 'mode-lite' }])
+  assert.deepEqual(disk(host).presets['p-alpha'], { modeId: 'mode-lite' })
+  assert.equal(disk(host).presets['p-beta'], undefined)
+  assert.ok(textOf(notice(root, 'ok')[0]).includes(t('presets.saved')))
+  assert.equal(oneLabel(panel(root, 'presets'), alphaLabel).props.value, 'mode-lite')
+  // 另一个预设不受影响
+  assert.equal(oneLabel(panel(root, 'presets'), 'Beta — ' + t('presets.columnMode')).props.value, '')
+
+  await change(oneLabel(panel(root, 'presets'), alphaLabel), '')
+  assert.deepEqual(posts(host)[1], { action: 'savePreset', presetId: 'p-alpha', modeId: null })
+  assert.equal(Object.hasOwn(disk(host).presets, 'p-alpha'), false)
+  assert.equal(oneLabel(panel(root, 'presets'), alphaLabel).props.value, '')
+  assert.equal(notice(root, 'ok').length, 1)
+})
+
+// ── 预览页 ──────────────────────────────────────────────────────────────────
+
+test('预览页：切换标签才请求预览，展示来源/层/板块/统计/提示词，软破限开关即时保存并重算', async (ctx) => {
+  const store0 = previewStore()
+  const host = startHost(ctx, { store: store0 })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  assert.equal(host.requests.some((r) => r.url.includes('/preview')), false, '未进入预览页时不应请求 /preview')
+
+  await press(root.findAll((n) => n.type === 'button' && n.props.role === 'tab' && n.props.id === 'pc-tab-preview')[0])
+  let p = panel(root, 'preview')
+  const previewGets = () => host.requests.filter((r) => r.method === 'GET' && r.url.startsWith(API + '/preview'))
+  assert.equal(previewGets().length, 1)
+  assert.equal(previewGets()[0].url, API + '/preview')
+  oneByText(p, '全局层', 'p')
+  assert.equal(p.findAll((n) => n.type === 'div' && cls(n).includes('pc-layer')).length, 1)
+  const layerText = textOf(p.findAll((n) => n.type === 'div' && cls(n).includes('pc-layer'))[0])
+  assert.ok(layerText.includes(t('preview.main')))
+  assert.ok(layerText.includes('工作模式'))
+  assert.ok(layerText.includes('1 条'))
+  const mergedRows = p.findAll((n) => n.type === 'div' && cls(n).includes('pc-mergedrow'))
+  assert.equal(mergedRows.length, 1)
+  assert.ok(textOf(mergedRows[0]).includes('个性'))
+  assert.ok(textOf(mergedRows[0]).includes('来自：全局层'))
+  const dts = p.findAll((n) => n.type === 'dt').map((n) => textOf(n))
+  assert.deepEqual(dts, ['字符', '板块', '条例', '去重板块', '去重条例'])
+  const dds = p.findAll((n) => n.type === 'dd').map((n) => textOf(n))
+  const firstPrompt = textOf(p.findAll((n) => n.type === 'pre')[0])
+  assert.ok(firstPrompt.startsWith('# 人格设定'))
+  assert.ok(firstPrompt.includes('## 个性'))
+  assert.ok(firstPrompt.includes('- 回答前先复述对方的请求。'))
+  assert.equal(firstPrompt.includes(SOFT_TEXT), false)
+  assert.deepEqual(dds, [String(firstPrompt.length), '1', '1', '0', '0'])
+
+  // 软破限：初始关闭；点一下 → POST setSoft{enabled:true} → 落盘 → 预览重算追加 SOFT_TEXT
+  let sw = oneLabel(p, t('preview.soft'))
+  assert.equal(sw.props.role, 'switch')
+  assert.equal(sw.props['aria-checked'], 'false')
+  await press(sw)
+  await settle(40)
+  assert.deepEqual(posts(host), [{ action: 'setSoft', enabled: true }])
+  assert.equal(disk(host).soft, true)
+  assert.ok(textOf(notice(root, 'ok')[0]).includes(t('preview.softSaved')))
+  p = panel(root, 'preview')
+  assert.equal(oneLabel(p, t('preview.soft')).props['aria-checked'], 'true')
+  const softPrompt = textOf(p.findAll((n) => n.type === 'pre')[0])
+  assert.ok(softPrompt.endsWith('\n\n' + SOFT_TEXT))
+  assert.ok(softPrompt.includes('- 回答前先复述对方的请求。'))
+  assert.ok(previewGets().length >= 2, '保存 soft 后应重新拉取预览')
+
+  // 再关掉
+  await press(oneLabel(p, t('preview.soft')))
+  await settle(40)
+  assert.deepEqual(posts(host)[1], { action: 'setSoft', enabled: false })
+  assert.equal(disk(host).soft, false)
+  p = panel(root, 'preview')
+  assert.equal(oneLabel(p, t('preview.soft')).props['aria-checked'], 'false')
+  assert.equal(textOf(p.findAll((n) => n.type === 'pre')[0]).includes(SOFT_TEXT), false)
+
+  // 切换预览对象为会话：GET /preview?session=s-live；会话没有私有层，预设绑定 mode-lite 生效
+  const target = oneLabel(p, t('preview.target'))
+  assert.equal(target.props.value, '')
+  await change(target, 'session:s-live')
+  await settle(20)
+  assert.equal(previewGets().at(-1).url, API + '/preview?session=s-live')
+  p = panel(root, 'preview')
+  oneByText(p, '预设绑定', 'p')
+  assert.ok(textOf(p.findAll((n) => n.type === 'div' && cls(n).includes('pc-layer'))[0]).includes('简易模式'))
+  assert.equal(oneLabel(p, t('preview.target')).props.value, 'session:s-live')
+
+  // 切换为预设
+  await change(oneLabel(p, t('preview.target')), 'preset:p-alpha')
+  await settle(20)
+  assert.equal(previewGets().at(-1).url, API + '/preview?preset=p-alpha')
+  p = panel(root, 'preview')
+  oneByText(p, '预设绑定', 'p')
+
+  // 切换为项目：按 cwd 查询
+  const key = T.pathKey('C:\\work\\proj')
+  await change(oneLabel(p, t('preview.target')), 'project:' + key)
+  await settle(20)
+  assert.equal(previewGets().at(-1).url, API + '/preview?cwd=' + encodeURIComponent('C:\\work\\proj'))
+  p = panel(root, 'preview')
+  oneByText(p, '全局层', 'p')
+
+  // 刷新按钮：重新 GET
+  const before = previewGets().length
+  await press(oneButton(p, t('preview.refresh')))
+  await settle(20)
+  assert.equal(previewGets().length, before + 1)
+})
+
+// ── 英文 locale ─────────────────────────────────────────────────────────────
+
+test('英文翻译下渲染整套界面：标题、标签页与按钮都走英文词典', async (ctx) => {
+  const host = startHost(ctx, { store: createDefaultStore() })
+  const tEn = T.makeT((key) => T.DICT.en[key])
+  installFetch(ctx, host.fetch)
+  const renderer = await mount(ctx, h(T.App, { t: tEn }))
+  const root = renderer.root
+  oneByText(root, 'Persona Composer', 'h1')
+  const tabs = root.findAll((n) => n.type === 'button' && n.props.role === 'tab')
+  assert.deepEqual(tabs.map((x) => textOf(x)), ['Compose', 'Blocks', 'Modes', 'Presets', 'Preview'])
+  oneButton(panel(root, 'compose'), 'Save this layer')
+  await press(tabs[1])
+  oneButton(panel(root, 'blocks'), T.DICT.en['blocks.new'])
+  oneByText(panel(root, 'blocks'), T.DICT.en['blocks.pick'], 'p')
+})
