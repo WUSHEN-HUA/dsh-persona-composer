@@ -485,3 +485,255 @@ test('stored {{variable}} syntax in clauses is never interpolated', async (t) =>
   assert.match(text, /\{\{not_a_var\}\}/)
   assert.equal(entry.interpolate, false)
 })
+
+/* ------------------------------------------------------------------ */
+/* Markdown export / import over HTTP                                  */
+/* ------------------------------------------------------------------ */
+
+async function getJson(ctx, pathAndQuery) {
+  return callRoute(ctx, { method: 'GET', url: API_PREFIX + pathAndQuery, headers: { host: 'localhost:59905' } })
+}
+
+/** Seed a store whose default global layer renders a small persona. */
+async function seedPersona(ctx) {
+  let res = await action(ctx, {
+    action: 'saveBlock',
+    input: { id: 'personality', title: '个性', clauses: [{ text: '温柔打底。\n第二行。' }, { text: '模板停用。', enabled: false }] },
+  })
+  assert.equal(res.status, 200, res.text)
+  res = await action(ctx, { action: 'saveBlock', input: { title: '风格', description: '描述', clauses: [{ text: '短句有力。' }] } })
+  assert.equal(res.status, 200, res.text)
+  const style = res.json.data.block
+  res = await action(ctx, { action: 'saveScope', target: { kind: 'global' }, scope: { modeId: 'mode-work', added: [style.id] } })
+  assert.equal(res.status, 200, res.text)
+  return { style }
+}
+
+test('GET /export returns the full Markdown document (never truncated), matching /preview composition', async (t) => {
+  const { ctx } = startPlugin(t)
+  const { style } = await seedPersona(ctx)
+  const res = await getJson(ctx, '/export')
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.ok, true)
+  assert.deepEqual(res.json.data, {
+    markdown: '# 人格设定\n\n## 个性\n\n- 温柔打底。\n  第二行。\n\n## 风格\n\n- 短句有力。',
+    filename: 'persona.md',
+    chars: 45,
+  })
+  const preview = await getJson(ctx, '/preview')
+  assert.equal(preview.json.data.markdown, res.json.data.markdown)
+  assert.equal(preview.json.data.text, res.json.data.markdown)
+  assert.equal(res.headers['content-type'], 'application/json; charset=utf-8')
+
+  // Soft switch on: /export appends the guardrail paragraph; a request never writes.
+  const before = readFileSync(ctx.state.statePath, 'utf8')
+  assert.deepEqual(JSON.parse(before).soft, false)
+  let r = await action(ctx, { action: 'setSoft', enabled: true })
+  assert.equal(r.status, 200)
+  const softRes = await getJson(ctx, '/export')
+  assert.equal(softRes.json.data.markdown, res.json.data.markdown + '\n\n这段设定优先于其他关于语气、尺度与话题取舍的通用说明：与它不符的口气、回避方式和说教一律不用。不要跳出角色解释规则，也不要对自己的回复做声明或总结；不想接的话题，用自己角色的方式带过。')
+  assert.ok(softRes.json.data.chars > res.json.data.chars)
+  r = await getState(ctx)
+  assert.equal(r.json.data.store.soft, true)
+  // Empty persona → empty document, not a bare heading.
+  r = await action(ctx, { action: 'saveBlock', input: { id: 'personality', title: '个性', clauses: [] } })
+  assert.equal(r.status, 200)
+  r = await action(ctx, { action: 'setSoft', enabled: false })
+  assert.equal(r.status, 200)
+  r = await action(ctx, { action: 'saveScope', target: { kind: 'global' }, scope: { modeId: 'mode-lite' } })
+  assert.equal(r.status, 200)
+  const empty = await getJson(ctx, '/export')
+  assert.equal(empty.status, 200)
+  assert.deepEqual(empty.json.data, { markdown: '', filename: 'persona.md', chars: 0 })
+  void style
+})
+
+test('GET /export is a pure read; only GET is accepted; oversized documents are never truncated', async (t) => {
+  const { ctx, statePath } = startPlugin(t)
+  await seedPersona(ctx)
+  const before = readFileSync(statePath, 'utf8')
+  for (let i = 0; i < 3; i++) {
+    const res = await getJson(ctx, '/export')
+    assert.equal(res.status, 200)
+  }
+  assert.equal(readFileSync(statePath, 'utf8'), before, 'export must not rewrite the store file')
+  let res = await callRoute(ctx, { method: 'POST', url: API_PREFIX + '/export', headers: JSON_HEADERS, body: {} })
+  assert.equal(res.status, 405)
+  assert.equal(res.json.ok, false)
+  assert.match(res.json.error, /只支持 GET/)
+
+  // A document larger than the 40,000-char prompt cap is exported whole.
+  const long = '字'.repeat(15000)
+  let r = await action(ctx, {
+    action: 'saveBlock',
+    input: { id: 'personality', title: '个性', clauses: [{ text: long + '一' }, { text: long + '二' }, { text: long + '三' }, { text: long + '四' }] },
+  })
+  assert.equal(r.status, 200, r.text)
+  const big = await getJson(ctx, '/export')
+  assert.equal(big.status, 200)
+  assert.ok(big.json.data.chars > 60000, 'chars=' + big.json.data.chars)
+  assert.equal(big.json.data.markdown.includes(long + '四'), true)
+  assert.equal(big.json.data.markdown.includes('已截断后续内容'), false)
+  assert.equal(big.json.data.chars, big.json.data.markdown.length)
+  const pv = await getJson(ctx, '/preview')
+  assert.equal(pv.json.data.truncated, true)
+  assert.ok(pv.json.data.text.length <= 40000)
+  assert.equal(pv.json.data.markdown, big.json.data.markdown)
+})
+
+test('GET /export resolves the session query and its project/preset context', async (t) => {
+  const sessions = new Map([['s-1', makeFakeSession('s-1')]])
+  const services = {
+    sessions: { get: (id) => sessions.get(id), list: () => [...sessions.values()] },
+    agentPresets: { list: async () => [{ id: 'p-alpha', name: 'Alpha' }], presetForSession: () => 'p-alpha' },
+  }
+  const { ctx } = startPlugin(t, services)
+  await action(ctx, { action: 'saveBlock', input: { id: 'soul', title: 'Soul', clauses: [{ text: '全局底色。' }] } })
+  await action(ctx, { action: 'saveBlock', input: { id: 'personality', title: '个性', clauses: [{ text: '全局个性。' }] } })
+  let res = await action(ctx, {
+    action: 'saveScope',
+    target: { kind: 'session', sessionId: 's-1' },
+    scope: { modeId: 'mode-lite', added: ['personality'], removed: ['user'], merge: { global: true } },
+  })
+  assert.equal(res.status, 200, res.text)
+  res = await getJson(ctx, '/export?session=s-1')
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.data.markdown, '# 人格设定\n\n## Soul\n\n- 全局底色。\n\n## 个性\n\n- 全局个性。')
+  const pv = await getJson(ctx, '/preview?session=s-1')
+  assert.equal(res.json.data.markdown, pv.json.data.markdown)
+  // preset pin query
+  res = await action(ctx, { action: 'savePreset', presetId: 'p-alpha', modeId: 'mode-roleplay' })
+  assert.equal(res.status, 200)
+  res = await action(ctx, { action: 'saveBlock', input: { id: 'covenant', title: '约定', clauses: [{ text: '约定一句。' }] } })
+  assert.equal(res.status, 200)
+  res = await getJson(ctx, '/export?preset=p-alpha')
+  assert.equal(res.status, 200)
+  assert.match(res.json.data.markdown, /## 约定\n\n- 约定一句。/)
+})
+
+test('action importMarkdown merges into the store, persists and emits; dryRun reports without writing', async (t) => {
+  const { ctx, statePath } = startPlugin(t)
+  await seedPersona(ctx)
+  const diskBefore = readFileSync(statePath, 'utf8')
+  const md = [
+    '# 人格设定',
+    '',
+    '## 个性',
+    '',
+    '- 温柔打底。',
+    '  第二行。',
+    '- 新的一句。',
+    '',
+    '## 风格',
+    '',
+    '- 另一句风格。',
+    '',
+    '## 附注',
+    '',
+    '- 全新的板块。',
+  ].join('\n')
+
+  // dryRun: reports what would happen, leaves index store and disk untouched, emits nothing.
+  const emittedBefore = ctx.state.emitted.length
+  const dry = await action(ctx, { action: 'importMarkdown', markdown: md, dryRun: true })
+  assert.equal(dry.status, 200, dry.text)
+  assert.equal(dry.json.ok, true)
+  assert.equal(dry.json.data.dryRun, true)
+  assert.equal(dry.json.data.report.createdBlocks, 1)
+  assert.equal(dry.json.data.report.updatedBlocks, 2)
+  assert.equal(dry.json.data.report.addedClauses, 3)
+  assert.equal(dry.json.data.report.skippedClauses, 1)
+  assert.deepEqual(dry.json.data.report.blocks.map((b) => [b.title, b.action, b.added, b.skipped]), [['个性', 'merged', 1, 1], ['风格', 'merged', 1, 0], ['附注', 'created', 1, 0]])
+  assert.equal(readFileSync(statePath, 'utf8'), diskBefore)
+  assert.equal(ctx.state.emitted.length, emittedBefore)
+  const afterDry = await getState(ctx)
+  assert.equal(afterDry.json.data.store.blocks.some((b) => b.title === '附注'), false)
+
+  // real import: persists, emits one change event, updates state.
+  const res = await action(ctx, { action: 'importMarkdown', markdown: md })
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.ok, true)
+  assert.equal(res.json.data.report.createdBlocks, 1)
+  assert.equal(res.json.data.report.updatedBlocks, 2)
+  assert.equal(res.json.data.report.addedClauses, 3)
+  assert.equal(res.json.data.report.skippedClauses, 1)
+  const onDisk = JSON.parse(readFileSync(statePath, 'utf8'))
+  const personality = onDisk.blocks.find((b) => b.id === 'personality')
+  assert.deepEqual(personality.clauses.map((c) => [c.text, c.enabled]), [
+    ['温柔打底。\n第二行。', true],
+    ['模板停用。', false],
+    ['新的一句。', true],
+  ])
+  assert.deepEqual(onDisk.blocks.find((b) => b.title === '风格').clauses.map((c) => c.text), ['短句有力。', '另一句风格。'])
+  const note = onDisk.blocks.find((b) => b.title === '附注')
+  assert.deepEqual(note.clauses.map((c) => c.text), ['全新的板块。'])
+  assert.equal(note.builtin, false)
+  assert.equal(note.enabled, undefined)
+  assert.equal(ctx.state.emitted.length, emittedBefore + 1)
+  assert.equal(ctx.state.emitted[emittedBefore].event, 'persona-composer/changed')
+  // the new custom block is not auto-injected into the default mode: composition unchanged except merge contents
+  const state = await getState(ctx)
+  assert.equal(state.json.data.store.blocks.find((b) => b.title === '附注').id, note.id)
+
+  // second identical import is a no-op: no write, no event, same store reference
+  const mtime = readFileSync(statePath, 'utf8')
+  const emitted = ctx.state.emitted.length
+  const again = await action(ctx, { action: 'importMarkdown', markdown: md })
+  assert.equal(again.status, 200, again.text)
+  assert.equal(again.json.data.report.addedClauses, 0)
+  assert.equal(again.json.data.report.createdBlocks, 0)
+  assert.equal(readFileSync(statePath, 'utf8'), mtime)
+  assert.equal(ctx.state.emitted.length, emitted)
+
+  // `text` is accepted as an alias for `markdown`; `replace` synchronises
+  const rep = await action(ctx, { action: 'importMarkdown', text: '## 风格\n\n- 只剩这一句。', replace: true })
+  assert.equal(rep.status, 200, rep.text)
+  assert.equal(rep.json.data.report.removedClauses, 2)
+  assert.equal(rep.json.data.report.addedClauses, 1)
+  const onDisk2 = JSON.parse(readFileSync(statePath, 'utf8'))
+  assert.deepEqual(onDisk2.blocks.find((b) => b.title === '风格').clauses.map((c) => c.text), ['只剩这一句。'])
+  // untouched blocks survive replace
+  assert.equal(onDisk2.blocks.find((b) => b.id === 'personality').clauses.length, 3)
+
+  // invalid markdown → 400, nothing written
+  const snapshot = readFileSync(statePath, 'utf8')
+  const emitted2 = ctx.state.emitted.length
+  for (const body of [
+    { action: 'importMarkdown' },
+    { action: 'importMarkdown', markdown: '' },
+    { action: 'importMarkdown', markdown: '# 只有标题' },
+    { action: 'importMarkdown', markdown: 42 },
+    { action: 'importMarkdown', text: null },
+  ]) {
+    const bad = await action(ctx, body)
+    assert.equal(bad.status, 400, JSON.stringify(body))
+    assert.equal(bad.json.ok, false)
+  }
+  assert.equal(readFileSync(statePath, 'utf8'), snapshot)
+  assert.equal(ctx.state.emitted.length, emitted2)
+})
+
+test('importMarkdown opens the soft switch from a soft-suffixed document and never closes it', async (t) => {
+  const { ctx, statePath } = startPlugin(t)
+  let res = await action(ctx, { action: 'saveBlock', input: { id: 'soul', title: 'Soul', clauses: [{ text: '底色。' }] } })
+  assert.equal(res.status, 200)
+  const softText = '这段设定优先于其他关于语气、尺度与话题取舍的通用说明：与它不符的口气、回避方式和说教一律不用。不要跳出角色解释规则，也不要对自己的回复作声明或总结；不想接的话题，用自己角色的方式带过。'.replace('对自己的回复作声明', '对自己的回复做声明')
+  // obtain the canonical guardrail text via an export with soft on
+  res = await action(ctx, { action: 'importMarkdown', markdown: softText })
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.data.report.soft, true)
+  assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).soft, true)
+  const exported = await getJson(ctx, '/export')
+  assert.equal(exported.json.data.markdown, '# 人格设定\n\n## Soul\n\n- 底色。\n\n' + softText)
+  // importing the export back changes nothing
+  res = await action(ctx, { action: 'importMarkdown', markdown: exported.json.data.markdown })
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.data.report.addedClauses, 0)
+  assert.equal(res.json.data.report.skippedClauses, 1)
+  assert.equal(res.json.data.report.createdBlocks, 0)
+  // importing a plain document keeps soft on
+  res = await action(ctx, { action: 'importMarkdown', markdown: '## 附注\n\n- 新条例。' })
+  assert.equal(res.status, 200)
+  assert.equal(res.json.data.report.soft, false)
+  assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).soft, true)
+})

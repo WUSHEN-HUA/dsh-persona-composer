@@ -788,6 +788,104 @@ test('预览页：切换标签才请求预览，展示来源/层/板块/统计/�
   assert.equal(previewGets().length, before + 1)
 })
 
+test('预览页导出区：只读 textarea 展示完整 Markdown（不截断、含软文本），复制成功/失败、下载成功/失败与空文档禁用', async (ctx) => {
+  const store0 = previewStore()
+  const host = startHost(ctx, { store: store0 })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  const p = await openTab(root, 'preview')
+
+  // 导出区紧跟在最终提示词之后，heading + 字符数
+  const exportBox = () => panel(root, 'preview').findAll((n) => n.type === 'div' && cls(n).includes('pc-export'))[0]
+  const box = exportBox()
+  assert.ok(box, '应有导出区')
+  const heading = box.findAll((n) => n.type === 'h3' && cls(n).includes('pc-h3'))
+  assert.equal(textOf(heading[0]), t('preview.export'))
+  const expected = '# 人格设定\n\n## 个性\n\n- 回答前先复述对方的请求。'
+  let area = box.findAll((n) => n.type === 'textarea')[0]
+  assert.equal(area.props.readOnly, true)
+  assert.equal(area.props.value, expected)
+  assert.equal(area.props['aria-label'], t('preview.export'))
+  assert.ok(textOf(box).includes(t('preview.exportChars', { n: expected.length })), '应显示导出字符数')
+  assert.equal(box.findAll((n) => typeof n.type === 'string' && cls(n).includes('pc-hint') && textOf(n) === t('preview.exportEmpty')).length, 0)
+  // focus 时全选（不抛错）
+  const selected = []
+  area.props.onFocus({ target: { select() { selected.push(true) } } })
+  assert.deepEqual(selected, [true])
+
+  // 复制 Markdown：优先 navigator.clipboard，成功提示并保留提示词不变
+  const previousClipboard = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const writes = []
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: (text) => { writes.push(text); return Promise.resolve() } } } })
+  ctx.after(() => { if (previousClipboard) Object.defineProperty(globalThis, 'navigator', previousClipboard); else delete globalThis.navigator })
+  const copyBtn = box.findAll((n) => n.type === 'button' && textOf(n) === t('preview.exportCopy'))[0]
+  const downBtn = box.findAll((n) => n.type === 'button' && textOf(n) === t('preview.exportDownload'))[0]
+  assert.ok(copyBtn && downBtn)
+  assert.equal(copyBtn.props.disabled, false)
+  assert.equal(downBtn.props.disabled, false)
+  await press(copyBtn)
+  assert.deepEqual(writes, [expected])
+  assert.ok(textOf(notice(root, 'ok').at(-1)).includes(t('preview.exportCopied')))
+
+  // 复制失败：clipboard 拒绝且无可用的 execCommand 回退 → err 提示
+  globalThis.navigator.clipboard.writeText = () => Promise.reject(new Error('denied'))
+  const prevDocument = globalThis.document
+  globalThis.document = { createElement() { throw new Error('no dom') } }
+  ctx.after(() => { if (prevDocument === undefined) delete globalThis.document; else globalThis.document = prevDocument })
+  await press(exportBox().findAll((n) => n.type === 'button' && textOf(n) === t('preview.exportCopy'))[0])
+  assert.ok(textOf(notice(root, 'err').at(-1)).includes(t('preview.copyFail')))
+
+  // 下载 .md：走 saveTextFile → 临时 <a download>，Blob 内容是完整 Markdown
+  const created = []
+  const revoked = []
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  URL.createObjectURL = (blob) => { created.push(blob); return 'blob:persona' }
+  URL.revokeObjectURL = (u) => { revoked.push(u) }
+  ctx.after(() => { URL.createObjectURL = origCreate; URL.revokeObjectURL = origRevoke })
+  const appended = []
+  globalThis.document = {
+    createElement(tag) {
+      const el = { tag, attrs: {}, style: {}, setAttribute(k, v) { this.attrs[k] = v }, click() { el.clicked = true }, remove() { el.removed = true } }
+      created.push(el)
+      return el
+    },
+    body: { appendChild(el) { appended.push(el) } },
+  }
+  await press(exportBox().findAll((n) => n.type === 'button' && textOf(n) === t('preview.exportDownload'))[0])
+  const anchor = created.find((x) => x.tag === 'a')
+  assert.ok(anchor, '应创建临时 <a> 触发下载')
+  assert.equal(anchor.href, 'blob:persona')
+  assert.equal(anchor.download, 'persona.md')
+  assert.equal(anchor.style.display, 'none')
+  assert.equal(anchor.clicked, true)
+  assert.equal(anchor.removed, true)
+  assert.deepEqual(appended, [anchor])
+  assert.equal(await created.find((x) => x instanceof Blob).text(), expected)
+  assert.equal(created.find((x) => x instanceof Blob).type, 'text/markdown;charset=utf-8')
+  await settle(10)
+  assert.deepEqual(revoked, ['blob:persona'])
+  assert.ok(textOf(notice(root, 'ok').at(-1)).includes(t('preview.exportDownloaded', { filename: 'persona.md' })))
+
+  // 下载失败：没有 DOM 能力 → err 提示，不抛错
+  URL.createObjectURL = undefined
+  await press(exportBox().findAll((n) => n.type === 'button' && textOf(n) === t('preview.exportDownload'))[0])
+  assert.ok(textOf(notice(root, 'err').at(-1)).includes(t('preview.exportFail')))
+
+  // 空文档：禁用两个按钮并显示 exportEmpty 提示
+  const emptyHost = startHost(ctx, { store: createDefaultStore() })
+  installFetch(ctx, emptyHost.fetch)
+  const er = await mount(ctx, h(T.App, { t }))
+  await openTab(er.root, 'preview')
+  const ebox = panel(er.root, 'preview').findAll((n) => n.type === 'div' && cls(n).includes('pc-export'))[0]
+  const earea = ebox.findAll((n) => n.type === 'textarea')[0]
+  assert.equal(earea.props.value, '')
+  assert.ok(textOf(ebox).includes(t('preview.exportEmpty')))
+  for (const label of [t('preview.exportCopy'), t('preview.exportDownload')]) {
+    assert.equal(ebox.findAll((n) => n.type === 'button' && textOf(n) === label)[0].props.disabled, true)
+  }
+})
+
 // ── 英文 locale ─────────────────────────────────────────────────────────────
 
 test('英文翻译下渲染整套界面：标题、标签页与按钮都走英文词典', async (ctx) => {

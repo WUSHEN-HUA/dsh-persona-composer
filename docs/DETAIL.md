@@ -13,6 +13,7 @@
 - **预设绑定**：Agent 预设可绑定一个注入模式，在没有更具体的会话层或项目层时作为人格来源。
 - **软开关**：开启后在最终提示词末尾追加固定的软破限段落（`SOFT_TEXT`），全局生效，不随层变化。
 - **预览与统计**：显示来源层、参与的层、合并后的板块、字符/板块/条例数与去重数量，以及最终提示词全文。
+- **Markdown 导出与导入**：预览页底部把生效组合输出成完整的 Markdown 文档（`# 人格设定`、`## 板块名`、`- 条例`，多行条例续行缩进两个空格）；同一份文档可通过 `importMarkdown` 导回，按板块标题合并或同步，软破限段落单独识别为全局软开关。
 - **归档清理与子代理继承**：会话归档时立即删除其私有配置，启动时也会按归档集合清理；子代理不可单独配置，渲染时沿 `parentSession` 向上继承根会话的私有作用域。
 - **原子持久化**：配置写入 `<DSH_HOME>/persona-composer/store.json`，临时文件 + 重命名原子替换；文件损坏时改名保留副本并回退默认配置。
 
@@ -26,7 +27,7 @@
 | **板块** | 左侧板块列表和「＋ 新建板块」；右侧编辑名称、说明（可选）与条例列表，每条条例有文本框、「模板启用」勾选、上移、下移、删除单条，可「＋ 添加条例」「保存板块」，自定义板块可「删除」。模板里取消「模板启用」后该条例在哪里都不注入；编排页的作用域开关是第二道闸。 |
 | **模式** | 左侧模式列表和「＋ 新建模式」；右侧编辑名称、说明（可选）与「包含的板块（按注入顺序）」，可上移、下移、移除，并从「可添加的板块」里加入板块，然后「保存模式」。内置模式提供「恢复默认板块」，自定义模式可「删除模式」（仍被引用时宿主会拒绝并列出被谁使用）。 |
 | **预设** | 列出全部 Agent 预设（名称、id、说明），每行一个下拉：默认「跟随全局层（不单独绑定）」，或绑定到某个注入模式；选择后立即保存。生效顺序为 会话层 → 项目层 → 预设绑定 → 全局层：会话有私有设置或所在目录有项目层时，预设绑定不生效。 |
-| **预览** | 选择预览对象「全局默认」「某个会话」「某个项目」「某个预设」；「末尾软破限」开关（role=switch，全局生效，改动即保存）。结果区显示来源（会话层/项目层/预设绑定/全局层）、生效的层（主层/叠加 标签、模式名、板块数与条例数）、合并后的板块（条数、来自哪些层）、字符/板块/条例/去重统计，以及最终提示词全文，并可「复制提示词」「刷新预览」。预览按**已保存**的配置计算，未保存的草稿要先保存；超过 40,000 字符会截断并提示。 |
+| **预览** | 选择预览对象「全局默认」「某个会话」「某个项目」「某个预设」；「末尾软破限」开关（role=switch，全局生效，改动即保存）。结果区显示来源（会话层/项目层/预设绑定/全局层）、生效的层（主层/叠加 标签、模式名、板块数与条例数）、合并后的板块（条数、来自哪些层）、字符/板块/条例/去重统计，以及最终提示词全文，并可「复制提示词」「刷新预览」；最下方的 **导出预览（Markdown）** 用只读文本框展示完整 Markdown 全文与字符数，提供「复制 Markdown」「下载 .md」（`persona.md`），空文档时两个按钮禁用并提示「（空文档：当前没有可导出的内容）」。预览按**已保存**的配置计算，未保存的草稿要先保存；提示词超过 40,000 字符会截断并提示，但导出预览的 Markdown 始终完整、不截断。 |
 
 保存过程与生效时机：保存中与创建成功后页面顶部有状态横幅（错误为 role=alert）。所有改动写入存储后立即对下一次提示词组装可见——**保存后从下一次模型步骤起生效，无需重启**。预览同样读取已保存配置，不读草稿。
 
@@ -44,7 +45,7 @@
 - **层内生效板块**：取该层 `modeId` 模式的板块顺序，去掉该层 `removed` 里的，再按 `added` 的顺序追加（去重、只保留仍存在的板块）。`modeId` 为空时只有 `added` 里的板块。保存作用域时，`added` 中与所选模式重复的条目会被丢弃，`removed` 中不属于所选模式的条目会被丢弃。
 - **层内生效条例**：只取生效板块下的条例；条例必须 `enabled !== false`、文本非空，且条例 id 不在该层 `clausesOff` 中。模板停用的条例无法在层内重新打开。
 - **合并去重**：按层序从主层到下层遍历。板块按 id 合并到第一次出现的那一节，下层的新条例追加在后面；条例按「去空白并折叠连续空白」后的文本在全部层间去重，只保留先出现的一条（因此会话层与全局层写同一句只注入一次）。没有任何生效条例的板块不输出、也不计入统计。`dedupedBlocks` 记录后续层里重复遇到的板块次数，`dedupedClauses` 记录因空文本或重复而被丢弃的条例条数。
-- **输出格式**：`# 人格设定` 开头，每个板块一节 `## 板块名`，每条条例一行 `- 条例文本`（多行条例的续行缩进两个空格），节与节之间空一行。没有任何生效条例时基础文本为空。
+- **输出格式**：`# 人格设定` 开头，每个板块一节 `## 板块名`，每条条例一行 `- 条例文本`（多行条例的续行缩进两个空格），节与节之间空一行。没有任何生效条例时基础文本为空。`composePersona` 结果同时带 `text`（受 40,000 字符上限约束的提示词）与 `markdown`（不截断的完整文档；开启软开关时在末尾空行后接 `SOFT_TEXT`，仅软文本时 `markdown` 为 `SOFT_TEXT`、基础文本为空时 `markdown` 为空串）。
 - **软文本与截断**：开启软开关时在基础文本末尾以空行接上 `SOFT_TEXT`（基础文本为空时只输出软文本）。最终文本超过 40,000 字符时：保留软文本与截断说明「（人格提示词超过 40000 字上限，已截断后续内容。）」，把基础文本截到剩余长度并尽量退到最后一个换行处，返回 `truncated: true`。
 - **预设解析（渲染时）**：先取 `agentPresets.composedPreset(agent.ctx)`，再取会话记录的预设（`agentPresets.presetForSession(session)`，回退 `header.agentPreset`），再回退 `context.presetId`。绑定的模式只有在规则 3 才会被使用。
 - **工作目录与项目键**：渲染时 `cwd` 取上下文传入值，但会话 `header.cwd` 为非空字符串时优先用它。项目键把反斜杠转 `/`、折叠连续 `/`、转小写、去掉末尾 `/`（盘符根如 `d:/` 保留末尾 `/`），所以同一目录的不同写法视为同一项目。
@@ -74,7 +75,11 @@
 
 ### `GET /api/persona-composer/preview?session=&preset=&cwd=`
 
-返回 `composePersona` 结果：`text`（最终提示词，空人格为 `""`）、`truncated`、`soft`、`source`（`session`｜`project`｜`preset`｜`global`｜`none`）、`strategy`（同 `source`）、`presetId`、`presetModeId`、`layers`（每层 `kind`、`label`、`modeId`、`modeName`、`merged`、`blocks` 板块标题、`clauses` 条例数）、`blocks`（合并后每个有内容的板块 `id`、`title`、`clauses`、`sources`）、`stats`（`chars`、`baseChars`、`blocks`、`clauses`、`dedupedBlocks`、`dedupedClauses`）。
+返回 `composePersona` 结果：`text`（最终提示词，空人格为 `""`）、`markdown`（完整 Markdown 文档，不截断）、`truncated`、`soft`、`source`（`session`｜`project`｜`preset`｜`global`｜`none`）、`strategy`（同 `source`）、`presetId`、`presetModeId`、`layers`（每层 `kind`、`label`、`modeId`、`modeName`、`merged`、`blocks` 板块标题、`clauses` 条例数）、`blocks`（合并后每个有内容的板块 `id`、`title`、`clauses`、`sources`）、`stats`（`chars`、`baseChars`、`blocks`、`clauses`、`dedupedBlocks`、`dedupedClauses`）。查询参数同 `/export`。
+
+### `GET /api/persona-composer/export?session=&preset=&cwd=`
+
+纯读取，解析查询的方式与 `/preview` 相同，返回 `data: { markdown, filename: 'persona.md', chars }`：`markdown` 是当前生效组合的完整 Markdown 文档（不截断、含软文本当且仅当软开关开启；空人格为 `""`），`chars` 是 `markdown.length`。只接受 GET，其他方法返回 405；不会写盘。它对应界面导出预览区的同一份内容（界面预览页直接使用 `/preview` 返回的 `markdown` 字段，不额外请求 `/export`）。
 
 ### `POST /api/persona-composer/action`
 
@@ -92,6 +97,7 @@
 | `savePreset` | `presetId`（别名 `preset`、`agentPreset`、`id`）与 `modeId`（缺失时取 `mode`，都没有则视为取消绑定） | `presetId` 去空白后 1–200 字符；`modeId` 为空（`null`、`undefined` 或 `""`）时删除绑定，否则必须是已存在的模式。返回 `{ store }`。 |
 | `setSoft` | `enabled: boolean`（非布尔时回退取 `value`） | 设置全局软开关，非布尔值返回 400。返回 `{ store }`。 |
 | `removeSession` | `sessionId`（或 `id`） | 删除指定会话的私有配置；不存在时不做改动，返回 `{ store, removed: false }`，删除成功返回 `removed: true`。 |
+| `importMarkdown` | `markdown`（别名 `text`；空白或非字符串返回 400），可选 `replace: boolean`、`dryRun: boolean` | 把 Markdown 文档导入人格库：`## 标题` 为板块名（可选的 `#` 文档标题或无标题时使用「导入的人格」），`- 条例`/段落为条例。同名板块（不区分大小写）默认合并，重复条例跳过；`replace: true` 时把该板块条例同步为文档内容（文本相同的条例保留原 `id` 与启用状态，其余删除计入 `removed`）。文档末尾若带导出的软破限段落则打开全局软开关，缺失时从不关闭软开关。未知标题新建自定义板块。`dryRun: true` 只返回报告不落盘；无改动时也不写盘。返回 `{ store, report }`（`dryRun` 时另带 `dryRun: true`）；`report` 含 `blocks`（`id`、`title`、`action` 为 `created`/`merged`/`replaced`/`unchanged`、`added`、`skipped`、`removed`、`kept`、`total`）、`createdBlocks`、`updatedBlocks`、`addedClauses`、`skippedClauses`、`removedClauses`、`soft`。文档超过 500,000 字符、单条条例超过 20,000 字符、空文档或没有任何条例均返回 400。 |
 
 当前版本不支持其他 `action`，未知操作返回 400「不支持的操作：…」。
 

@@ -282,3 +282,68 @@ test('apply(ctx) 在没有 locale 服务时仍注册插槽，label 退回内置�
     else globalThis.document = previousDocument
   }
 })
+
+// ────────────────────────────────────────────────────────────────────────────
+// saveTextFile：浏览器端 Markdown 下载（Blob + 临时 <a download>）
+// ────────────────────────────────────────────────────────────────────────────
+
+test('saveTextFile 用 Blob 创建 .md 下载并异步 revoke；缺少 DOM 或触发失败时返回 false', async (t) => {
+  const priorDocument = globalThis.document
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  t.after(() => {
+    if (priorDocument === undefined) delete globalThis.document
+    else globalThis.document = priorDocument
+    URL.createObjectURL = origCreate
+    URL.revokeObjectURL = origRevoke
+  })
+
+  // 1) 正常路径
+  const blobs = []
+  const anchors = []
+  const appended = []
+  const revoked = []
+  URL.createObjectURL = (blob) => { blobs.push(blob); return 'blob:md-1' }
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  globalThis.document = {
+    createElement(tag) {
+      const el = { tag, style: {}, attrs: {}, setAttribute(k, v) { this.attrs[k] = v } }
+      if (tag === 'a') { el.clicked = false; el.click = () => { el.clicked = true }; el.remove = () => { el.removed = true } }
+      return el
+    },
+    body: { appendChild(el) { appended.push(el) } },
+  }
+  const text = '# 人格设定\n\n## 个性\n\n- 第一行\n  第二行'
+  assert.equal(T.saveTextFile(text, 'persona.md'), true)
+  assert.equal(blobs.length, 1)
+  assert.ok(blobs[0] instanceof Blob)
+  assert.equal(blobs[0].type, 'text/markdown;charset=utf-8')
+  assert.equal(await blobs[0].text(), text)
+  assert.equal(appended.length, 1)
+  const a = appended[0]
+  assert.equal(a.tag, 'a')
+  assert.equal(a.href, 'blob:md-1')
+  assert.equal(a.download, 'persona.md')
+  assert.equal(a.style.display, 'none')
+  assert.equal(a.attrs.href, undefined, 'href 应作为属性赋值而非 setAttribute')
+  assert.equal(a.clicked, true)
+  assert.equal(a.removed, true)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.deepEqual(revoked, ['blob:md-1'])
+
+  // 2) 空文本也照常导出（是否禁用按钮由界面决定）
+  assert.equal(T.saveTextFile('', 'empty.md'), true)
+  assert.equal(await blobs[1].text(), '')
+
+  // 3) 没有 document / Blob / URL.createObjectURL 时返回 false，不抛错
+  delete globalThis.document
+  assert.equal(T.saveTextFile(text, 'persona.md'), false)
+  globalThis.document = { createElement() { throw new Error('boom') }, body: { appendChild() {} } }
+  assert.equal(T.saveTextFile(text, 'persona.md'), false)
+  // 4) 附加到 body 抛错时也返回 false
+  globalThis.document = {
+    createElement() { return { style: {}, setAttribute() {}, click() {}, remove() {} } },
+    body: { appendChild() { throw new Error('detached') } },
+  }
+  assert.equal(T.saveTextFile(text, 'persona.md'), false)
+})
