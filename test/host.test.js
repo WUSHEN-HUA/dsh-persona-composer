@@ -26,6 +26,7 @@ function makeCtx(services = {}, statePath) {
     contexts: [],
     routes: [],
     listeners: new Map(),
+    registrations: [],
     effects: [],
     emitted: [],
   }
@@ -34,14 +35,15 @@ function makeCtx(services = {}, statePath) {
     get(name) {
       return services[name]
     },
-    on(event, fn) {
+    on(event, fn, options) {
       if (!state.listeners.has(event)) state.listeners.set(event, [])
       state.listeners.get(event).push(fn)
+      state.registrations.push({ event, options })
       return () => {}
     },
-    emit(event, payload) {
-      state.emitted.push({ event, payload })
-      for (const fn of state.listeners.get(event) ?? []) fn(payload)
+    emit(event, ...args) {
+      state.emitted.push({ event, payload: args[0] })
+      for (const fn of state.listeners.get(event) ?? []) fn(...args)
     },
     effect(fn, label) {
       state.effects.push(label)
@@ -736,4 +738,454 @@ test('importMarkdown opens the soft switch from a soft-suffixed document and nev
   assert.equal(res.status, 200)
   assert.equal(res.json.data.report.soft, false)
   assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).soft, true)
+})
+
+/* ------------------------------------------------------------------ */
+/* Task-midway reminder (执守回铃)                                     */
+/* ------------------------------------------------------------------ */
+
+async function pluginWithConduct(t, services = {}, reminder = {}) {
+  const started = startPlugin(t, services)
+  const { ctx } = started
+  let res = await action(ctx, {
+    action: 'saveBlock',
+    input: {
+      id: 'conduct',
+      title: '守则',
+      clauses: [
+        { text: '**先给结论，再解释原因。** 后面的解释不进摘要。' },
+        { text: '- 不编造没核对过的事实。' },
+      ],
+    },
+  })
+  assert.equal(res.status, 200, res.text)
+  res = await action(ctx, {
+    action: 'saveBlock',
+    input: { id: 'identity', title: '身份', clauses: [{ text: '日常叫他「阿月」。' }] },
+  })
+  assert.equal(res.status, 200, res.text)
+  if (Object.keys(reminder).length) {
+    res = await action(ctx, { action: 'setReminder', input: reminder })
+    assert.equal(res.status, 200, res.text)
+  }
+  return started
+}
+
+function makeAgent(id, extra = {}) {
+  return { id, session: makeFakeSession(id, extra) }
+}
+
+function toolExec(agent, name = 'read_file', args = { path: 'a.txt' }, extra = {}) {
+  return { agent, name, arguments: args, ...extra }
+}
+
+async function postTool(ctx, exec, result = { isError: false }, downstream) {
+  const handlers = ctx.state.listeners.get('tools/post-execute') ?? []
+  assert.equal(handlers.length, 1)
+  return handlers[0](exec, result, async () => downstream ?? { kind: 'accept', content: [] })
+}
+
+async function preStep(ctx, payload, downstream) {
+  const handlers = ctx.state.listeners.get('agent/pre-step') ?? []
+  assert.equal(handlers.length, 1)
+  return handlers[0](payload, async () => downstream ?? { kind: 'enter', messages: payload.messages ?? [] })
+}
+
+test('reminder settings: state exposes defaults and setReminder validates, merges and persists', async (t) => {
+  const { ctx, statePath } = startPlugin(t)
+  let res = await getState(ctx)
+  assert.equal(res.status, 200)
+  const defaults = { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true }
+  assert.deepEqual(res.json.data.meta.reminder, defaults)
+  assert.deepEqual(res.json.data.store.reminder, defaults)
+
+  res = await action(ctx, { action: 'setReminder', input: { every: 5, pressure: 0.75 } })
+  assert.equal(res.status, 200, res.text)
+  const expected = { enabled: true, every: 5, pressure: 0.75, onRepeat: true, onError: true }
+  assert.deepEqual(res.json.data.reminder, expected)
+  assert.deepEqual(JSON.parse(readFileSync(statePath, 'utf8')).reminder, expected)
+  res = await getState(ctx)
+  assert.deepEqual(res.json.data.meta.reminder, expected)
+  assert.deepEqual(res.json.data.store.reminder, expected)
+
+  // A flat body works too and a partial patch keeps the other fields.
+  res = await action(ctx, { action: 'setReminder', enabled: false, onRepeat: false, onError: false })
+  assert.equal(res.status, 200, res.text)
+  assert.deepEqual(res.json.data.reminder, { enabled: false, every: 5, pressure: 0.75, onRepeat: false, onError: false })
+  // Two-decimal rounding keeps the stored threshold tidy.
+  res = await action(ctx, { action: 'setReminder', input: { pressure: 0.333 } })
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.data.reminder.pressure, 0.33)
+
+  const snapshot = readFileSync(statePath, 'utf8')
+  for (const body of [
+    { action: 'setReminder', input: { every: 4 } },
+    { action: 'setReminder', input: { every: 13 } },
+    { action: 'setReminder', input: { every: 5.5 } },
+    { action: 'setReminder', input: { pressure: 0.2 } },
+    { action: 'setReminder', input: { pressure: 1 } },
+    { action: 'setReminder', input: { enabled: 'yes' } },
+    { action: 'setReminder', input: { onRepeat: 1 } },
+    { action: 'setReminder', input: { bogus: true } },
+    { action: 'setReminder', input: 'nope' },
+  ]) {
+    const bad = await action(ctx, body)
+    assert.equal(bad.status, 400, JSON.stringify(body))
+    assert.equal(bad.json.ok, false)
+  }
+  assert.equal(readFileSync(statePath, 'utf8'), snapshot)
+})
+
+test('reminder listeners: post-execute and session/event are registered, pre-step is prepended', (t) => {
+  const { ctx } = startPlugin(t)
+  for (const event of ['tools/post-execute', 'agent/pre-step', 'session/event']) {
+    assert.equal(ctx.state.listeners.get(event)?.length, 1, event)
+  }
+  const prep = ctx.state.registrations.filter((registration) => registration.event === 'agent/pre-step')
+  assert.equal(prep.length, 1)
+  assert.equal(prep[0].options?.prepend, true)
+})
+
+test('reminder: every N direct tool calls injects one append-only user notice', async (t) => {
+  const { ctx } = await pluginWithConduct(t, {}, { every: 5 })
+  const agent = makeAgent('s-1')
+  for (let i = 1; i <= 4; i++) {
+    const quiet = await postTool(ctx, toolExec(agent, 'read_file', { path: 'file-' + i + '.txt' }))
+    assert.equal(quiet.additionalContexts, undefined, 'call ' + i)
+  }
+  const other = { id: 'other', role: 'user', content: [{ type: 'text', text: 'other' }], source: { kind: 'other' } }
+  const downstream = { kind: 'accept', content: [{ type: 'text', text: 'ok' }], additionalContexts: [other] }
+  const decision = await postTool(ctx, toolExec(agent, 'read_file', { path: 'file-5.txt' }), { isError: false }, downstream)
+  assert.equal(decision.kind, 'accept')
+  assert.deepEqual(decision.content, downstream.content)
+  assert.equal(decision.additionalContexts.length, 2)
+  assert.equal(decision.additionalContexts[0].id.length > 0, true)
+  assert.notEqual(decision.additionalContexts[0].id, other.id)
+  assert.equal(decision.additionalContexts[1], other)
+  const notice = decision.additionalContexts[0]
+  assert.equal(notice.role, 'user')
+  assert.equal(notice.content.length, 1)
+  assert.equal(notice.content[0].type, 'text')
+  const expected = [
+    '<system-reminder>',
+    '任务途中回铃，以下是你需要持续遵守的约束：',
+    '【守则】',
+    '- 先给结论，再解释原因。',
+    '- 不编造没核对过的事实。',
+    '称呼与身份：日常叫他「阿月」。',
+    '以上只是执守摘要，完整设定见系统提示词中的人格设定。',
+    '</system-reminder>',
+  ].join('\n')
+  assert.equal(notice.content[0].text, expected)
+  assert.equal(notice.content[0].text.includes('后面的解释不进摘要'), false)
+  assert.deepEqual(notice.source, { kind: 'persona-reminder', form: 'notice', summary: '任务途中回铃：工具间隔' })
+
+  // The counter restarted: the next four calls stay quiet and the ninth reminds again.
+  for (let i = 6; i <= 9; i++) {
+    const quiet = await postTool(ctx, toolExec(agent, 'read_file', { path: 'file-' + i + '.txt' }))
+    assert.equal(quiet.additionalContexts, undefined, 'call ' + i)
+  }
+  const next = await postTool(ctx, toolExec(agent, 'read_file', { path: 'file-10.txt' }))
+  assert.equal(next.additionalContexts.length, 1)
+  assert.equal(next.additionalContexts[0].source.summary, '任务途中回铃：工具间隔')
+})
+
+test('reminder: nested tool calls and subagent sessions neither count nor inject', async (t) => {
+  let meterCalls = 0
+  const services = { tokenMeter: { contextPressure() { meterCalls += 1; return { pressureTokens: 900, contextWindow: 1000 } } } }
+  const { ctx } = await pluginWithConduct(t, services, { every: 5 })
+  const agent = makeAgent('s-1')
+  for (let i = 0; i < 6; i++) {
+    const nested = await postTool(ctx, toolExec(agent, 'read_file', { path: 'nested-' + i }, { parent: { name: 'subagent' } }))
+    assert.equal(nested.additionalContexts, undefined)
+  }
+  // Nested calls left the counter at zero: four real calls are still quiet.
+  for (let i = 1; i <= 4; i++) {
+    const quiet = await postTool(ctx, toolExec(agent, 'read_file', { path: 'real-' + i }))
+    assert.equal(quiet.additionalContexts, undefined, 'real call ' + i)
+  }
+  const fifth = await postTool(ctx, toolExec(agent, 'read_file', { path: 'real-5' }))
+  assert.equal(fifth.additionalContexts.length, 1)
+
+  const sub = makeAgent('sub-1', { origin: 'subagent' })
+  for (let i = 0; i < 6; i++) {
+    const none = await postTool(ctx, toolExec(sub, 'read_file', { path: 'sub-' + i }), { isError: true })
+    assert.equal(none.additionalContexts, undefined)
+  }
+  const userMessage = { id: 'su-1', role: 'user', content: [{ type: 'text', text: '干活' }], source: { kind: 'user' } }
+  const subDecision = await preStep(ctx, {
+    agent: sub,
+    messages: [userMessage],
+    turn: 1,
+    step: 0,
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(subDecision.messages.map((message) => message.id), ['su-1'])
+  assert.equal(meterCalls, 0)
+})
+
+test('reminder: a tool error reminds once per consecutive failure streak', async (t) => {
+  const { ctx } = await pluginWithConduct(t)
+  const agent = makeAgent('s-1')
+  const first = await postTool(ctx, toolExec(agent, 'bash', { command: 'false' }), { isError: true })
+  assert.equal(first.additionalContexts.length, 1)
+  assert.equal(first.additionalContexts[0].source.summary, '任务途中回铃：工具报错')
+  // Still failing, with different arguments: same streak, no second error notice.
+  const second = await postTool(ctx, toolExec(agent, 'bash', { command: 'exit 2' }), { isError: true })
+  assert.equal(second.additionalContexts, undefined)
+  // A success ends the streak, so the next failure reminds again.
+  const success = await postTool(ctx, toolExec(agent, 'bash', { command: 'true' }), { isError: false })
+  assert.equal(success.additionalContexts, undefined)
+  const third = await postTool(ctx, toolExec(agent, 'bash', { command: 'false' }), { isError: true })
+  assert.equal(third.additionalContexts.length, 1)
+  assert.equal(third.additionalContexts[0].source.summary, '任务途中回铃：工具报错')
+
+  // onError:false silences error-driven reminders.
+  let res = await action(ctx, { action: 'setReminder', input: { onError: false } })
+  assert.equal(res.status, 200, res.text)
+  await postTool(ctx, toolExec(agent, 'bash', { command: 'true' }), { isError: false })
+  const silenced = await postTool(ctx, toolExec(agent, 'bash', { command: 'false' }), { isError: true })
+  assert.equal(silenced.additionalContexts, undefined)
+})
+
+test('reminder: identical consecutive calls remind; argument key order is ignored', async (t) => {
+  const { ctx } = await pluginWithConduct(t)
+  const agent = makeAgent('s-1')
+  const argsA = { path: 'a.txt', line: 1, nested: { b: 2, a: 1 } }
+  const argsAReordered = { nested: { a: 1, b: 2 }, line: 1, path: 'a.txt' }
+  const first = await postTool(ctx, toolExec(agent, 'read_file', argsA))
+  assert.equal(first.additionalContexts, undefined)
+  const repeat = await postTool(ctx, toolExec(agent, 'read_file', argsAReordered))
+  assert.equal(repeat.additionalContexts.length, 1)
+  assert.equal(repeat.additionalContexts[0].source.summary, '任务途中回铃：重复调用')
+
+  // After a reminder the chain restarts: one more identical call is a fresh first call.
+  const between = await postTool(ctx, toolExec(agent, 'read_file', argsA))
+  assert.equal(between.additionalContexts, undefined)
+  // Same arguments under a different tool name are not a repeat.
+  const otherTool = await postTool(ctx, toolExec(agent, 'write_file', argsAReordered))
+  assert.equal(otherTool.additionalContexts, undefined)
+  const otherRepeat = await postTool(ctx, toolExec(agent, 'write_file', argsA))
+  assert.equal(otherRepeat.additionalContexts.length, 1)
+  assert.equal(otherRepeat.additionalContexts[0].source.summary, '任务途中回铃：重复调用')
+
+  // onRepeat:false switches the repeat trigger off without touching the interval.
+  let res = await action(ctx, { action: 'setReminder', input: { onRepeat: false } })
+  assert.equal(res.status, 200, res.text)
+  const agent2 = makeAgent('s-2')
+  await postTool(ctx, toolExec(agent2, 'read_file', argsA))
+  const off = await postTool(ctx, toolExec(agent2, 'read_file', argsA))
+  assert.equal(off.additionalContexts, undefined)
+  const third = await postTool(ctx, toolExec(agent2, 'read_file', argsA))
+  assert.equal(third.additionalContexts, undefined)
+})
+
+test('reminder: context pressure above the threshold injects at most once per turn', async (t) => {
+  const reading = { pressureTokens: 500, contextWindow: 1000 }
+  let meterCalls = 0
+  let meterFails = false
+  const meter = {
+    contextPressure() {
+      meterCalls += 1
+      if (meterFails) throw new Error('meter down')
+      return { ...reading }
+    },
+  }
+  const { ctx } = await pluginWithConduct(t, { tokenMeter: meter })
+  const agent = makeAgent('s-1')
+  const userMessage = { id: 'u-1', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } }
+  const payload = { agent, messages: [userMessage], turn: 1, step: 0, signal: new AbortController().signal }
+  let decision = await preStep(ctx, payload)
+  assert.equal(decision.kind, 'enter')
+  assert.deepEqual(decision.messages.map((message) => message.id), ['u-1'])
+  assert.equal(meterCalls, 1)
+
+  reading.pressureTokens = 850
+  decision = await preStep(ctx, payload)
+  assert.equal(decision.messages.length, 2)
+  assert.equal(decision.messages[0], userMessage)
+  const notice = decision.messages[1]
+  assert.equal(notice.role, 'user')
+  assert.equal(notice.source.kind, 'persona-reminder')
+  assert.equal(notice.source.form, 'notice')
+  assert.equal(notice.source.summary, '任务途中回铃：上下文压力')
+  assert.match(notice.content[0].text, /^<system-reminder>\n任务途中回铃，以下是你需要持续遵守的约束：/)
+  assert.match(notice.content[0].text, /以上只是执守摘要，完整设定见系统提示词中的人格设定。\n<\/system-reminder>$/)
+  assert.equal(meterCalls, 2)
+
+  // A second step in the same turn skips before reading the meter again.
+  decision = await preStep(ctx, { ...payload, messages: [], step: 1 }, { kind: 'enter', messages: [] })
+  assert.deepEqual(decision, { kind: 'enter', messages: [] })
+  assert.equal(meterCalls, 2)
+
+  // A new turn starts with real user input: thresholds are checked again.
+  const nextUser = { id: 'u-2', role: 'user', content: [{ type: 'text', text: '再来' }], source: { kind: 'user' } }
+  decision = await preStep(ctx, { ...payload, messages: [nextUser], turn: 2, step: 0 })
+  assert.deepEqual(decision.messages.map((message) => message.id), ['u-2', decision.messages[1].id])
+  assert.equal(decision.messages[1].source.kind, 'persona-reminder')
+  assert.equal(meterCalls, 3)
+
+  // A queued reminder already in the step window means no duplicate pressure notice.
+  const other = makeAgent('s-2')
+  const own = { id: 'r-own', role: 'user', content: [{ type: 'text', text: '<system-reminder>\n...' }], source: { kind: 'persona-reminder', form: 'notice', summary: '任务途中回铃：工具间隔' } }
+  decision = await preStep(
+    ctx,
+    { agent: other, messages: [own], turn: 1, step: 0, signal: new AbortController().signal },
+    { kind: 'enter', messages: [own] },
+  )
+  assert.deepEqual(decision.messages.map((message) => message.id), ['r-own'])
+  assert.equal(meterCalls, 3)
+
+  // Rejected decisions, aborted signals, and unreadable meters all pass through untouched.
+  const third = makeAgent('s-3')
+  const signal = new AbortController().signal
+  const rejected = { kind: 'reject', reason: 'test' }
+  let out = await preStep(ctx, { agent: third, messages: [], turn: 1, step: 0, signal }, rejected)
+  assert.equal(out, rejected)
+  assert.equal(meterCalls, 3)
+  const controller = new AbortController()
+  controller.abort()
+  out = await preStep(ctx, { agent: third, messages: [], turn: 1, step: 0, signal: controller.signal })
+  assert.deepEqual(out, { kind: 'enter', messages: [] })
+  assert.equal(meterCalls, 3)
+  reading.contextWindow = undefined
+  out = await preStep(ctx, { agent: third, messages: [], turn: 1, step: 0, signal })
+  assert.equal(out.messages.length, 0)
+  assert.equal(meterCalls, 4)
+  reading.contextWindow = 1000
+  reading.pressureTokens = 850
+  meterFails = true
+  out = await preStep(ctx, { agent: third, messages: [], turn: 1, step: 0, signal })
+  assert.equal(out.messages.length, 0)
+  assert.equal(meterCalls, 5)
+  meterFails = false
+  // A threshold below the reading keeps the notice off.
+  let res = await action(ctx, { action: 'setReminder', input: { pressure: 0.9 } })
+  assert.equal(res.status, 200, res.text)
+  out = await preStep(ctx, { agent: third, messages: [], turn: 1, step: 0, signal })
+  assert.equal(out.messages.length, 0)
+  assert.equal(meterCalls, 6)
+})
+
+test('reminder: real user input resets counters; our own reminder does not', async (t) => {
+  const { ctx } = await pluginWithConduct(t, {}, { every: 5 })
+  const agent = makeAgent('s-1')
+  for (let i = 1; i <= 4; i++) {
+    const quiet = await postTool(ctx, toolExec(agent, 'read_file', { path: 'a-' + i }))
+    assert.equal(quiet.additionalContexts, undefined)
+  }
+  // Our own reminder in the incoming messages is not user input.
+  const own = { id: 'r-1', role: 'user', content: [{ type: 'text', text: '<system-reminder>\n...' }], source: { kind: 'persona-reminder', form: 'notice', summary: '任务途中回铃：工具间隔' } }
+  let decision = await preStep(
+    ctx,
+    { agent, messages: [own], turn: 1, step: 1, signal: new AbortController().signal },
+    { kind: 'enter', messages: [own] },
+  )
+  assert.equal(decision.messages.length, 1)
+  // The counter survived: the fifth direct call reminds.
+  const fifth = await postTool(ctx, toolExec(agent, 'read_file', { path: 'a-5' }))
+  assert.equal(fifth.additionalContexts.length, 1)
+
+  for (let i = 1; i <= 4; i++) {
+    const quiet = await postTool(ctx, toolExec(agent, 'read_file', { path: 'b-' + i }))
+    assert.equal(quiet.additionalContexts, undefined)
+  }
+  // A real user message resets every counter.
+  const userMessage = { id: 'u-2', role: 'user', content: [{ type: 'text', text: '我回来了' }], source: { kind: 'user' } }
+  decision = await preStep(ctx, { agent, messages: [userMessage], turn: 2, step: 0, signal: new AbortController().signal })
+  assert.deepEqual(decision.messages.map((message) => message.id), ['u-2'])
+  for (let i = 1; i <= 4; i++) {
+    const quiet = await postTool(ctx, toolExec(agent, 'read_file', { path: 'c-' + i }))
+    assert.equal(quiet.additionalContexts, undefined, 'call after reset ' + i)
+  }
+  const next = await postTool(ctx, toolExec(agent, 'read_file', { path: 'c-5' }))
+  assert.equal(next.additionalContexts.length, 1)
+})
+
+test('reminder: compaction summary/prune/end reset counters, related errors do not', async (t) => {
+  const { ctx } = await pluginWithConduct(t, {}, { every: 5 })
+  for (const type of ['compaction/summary', 'compaction/prune', 'compaction/end']) {
+    const agent = makeAgent('s-' + type.replace('/', '-'))
+    for (let i = 1; i <= 4; i++) {
+      const quiet = await postTool(ctx, toolExec(agent, 'read_file', { path: 'x-' + i }))
+      assert.equal(quiet.additionalContexts, undefined, type + ' call ' + i)
+    }
+    ctx.emit('session/event', agent.session, { type })
+    for (let i = 5; i <= 8; i++) {
+      const quiet = await postTool(ctx, toolExec(agent, 'read_file', { path: 'x-' + i }))
+      assert.equal(quiet.additionalContexts, undefined, type + ' call ' + i)
+    }
+    const ninth = await postTool(ctx, toolExec(agent, 'read_file', { path: 'x-9' }))
+    assert.equal(ninth.additionalContexts.length, 1, type)
+  }
+
+  // A compaction also restarts the error streak.
+  const errAgent = makeAgent('s-err')
+  let err = await postTool(ctx, toolExec(errAgent, 'bash', { command: 'false' }), { isError: true })
+  assert.equal(err.additionalContexts.length, 1)
+  err = await postTool(ctx, toolExec(errAgent, 'bash', { command: 'exit 2' }), { isError: true })
+  assert.equal(err.additionalContexts, undefined)
+  ctx.emit('session/event', errAgent.session, { type: 'compaction/end' })
+  err = await postTool(ctx, toolExec(errAgent, 'bash', { command: 'exit 3' }), { isError: true })
+  assert.equal(err.additionalContexts.length, 1)
+
+  // Unrelated events and events for another session leave the counters alone.
+  const agent = makeAgent('s-keep')
+  for (let i = 1; i <= 4; i++) await postTool(ctx, toolExec(agent, 'read_file', { path: 'y-' + i }))
+  ctx.emit('session/event', agent.session, { type: 'step/end' })
+  ctx.emit('session/event', makeFakeSession('someone-else'), { type: 'compaction/summary' })
+  const fifth = await postTool(ctx, toolExec(agent, 'read_file', { path: 'y-5' }))
+  assert.equal(fifth.additionalContexts.length, 1)
+})
+
+test('reminder: no conduct rules or enabled=false silences; soft switch rides the digest', async (t) => {
+  // Fresh store: its conduct block has no clauses, so nothing is ever injected,
+  // even with a full token meter reporting pressure above any threshold.
+  const fresh = startPlugin(t, { tokenMeter: { contextPressure() { return { pressureTokens: 900, contextWindow: 1000 } } } })
+  const agent = makeAgent('s-1')
+  for (let i = 1; i <= 9; i++) {
+    const none = await postTool(fresh.ctx, toolExec(agent, 'read_file', { path: 'a-' + i }))
+    assert.equal(none.additionalContexts, undefined)
+  }
+  const err = await postTool(fresh.ctx, toolExec(agent, 'bash', { command: 'false' }), { isError: true })
+  assert.equal(err.additionalContexts, undefined)
+  const user0 = { id: 'u-0', role: 'user', content: [{ type: 'text', text: '开始' }], source: { kind: 'user' } }
+  const quiet = await preStep(fresh.ctx, { agent, messages: [user0], turn: 1, step: 0, signal: new AbortController().signal })
+  assert.deepEqual(quiet.messages.map((message) => message.id), ['u-0'])
+
+  const meter = { contextPressure() { return { pressureTokens: 900, contextWindow: 1000 } } }
+  const second = await pluginWithConduct(t, { tokenMeter: meter }, { enabled: false })
+  const agent2 = makeAgent('s-2')
+  const user1 = { id: 'u-1', role: 'user', content: [{ type: 'text', text: '开始' }], source: { kind: 'user' } }
+  let decision = await preStep(second.ctx, { agent: agent2, messages: [user1], turn: 1, step: 0, signal: new AbortController().signal })
+  assert.deepEqual(decision.messages.map((message) => message.id), ['u-1'])
+  for (let i = 1; i <= 9; i++) {
+    const none = await postTool(second.ctx, toolExec(agent2, 'read_file', { path: 'b-' + i }))
+    assert.equal(none.additionalContexts, undefined)
+  }
+  const err2 = await postTool(second.ctx, toolExec(agent2, 'bash', { command: 'false' }), { isError: true })
+  assert.equal(err2.additionalContexts, undefined)
+
+  // Re-enable with a soft switch on: pressure path carries the soft hint.
+  let res = await action(second.ctx, { action: 'setReminder', input: { enabled: true, every: 5 } })
+  assert.equal(res.status, 200, res.text)
+  res = await action(second.ctx, { action: 'setSoft', enabled: true })
+  assert.equal(res.status, 200, res.text)
+  const user2 = { id: 'u-2', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } }
+  decision = await preStep(second.ctx, { agent: agent2, messages: [user2], turn: 2, step: 0, signal: new AbortController().signal })
+  assert.equal(decision.messages.length, 2)
+  assert.equal(decision.messages[1].source.summary, '任务途中回铃：上下文压力')
+  assert.match(decision.messages[1].content[0].text, /\n软开关开着：设定优先于其他关于语气、尺度与话题取舍的通用说明，不跳出角色解释规则。\n/)
+
+  // And the tool-interval path carries the same soft hint.
+  const agent3 = makeAgent('s-3')
+  for (let i = 1; i <= 4; i++) {
+    const quiet = await postTool(second.ctx, toolExec(agent3, 'read_file', { path: 'c-' + i }))
+    assert.equal(quiet.additionalContexts, undefined)
+  }
+  const fifth = await postTool(second.ctx, toolExec(agent3, 'read_file', { path: 'c-5' }))
+  assert.equal(fifth.additionalContexts.length, 1)
+  const text = fifth.additionalContexts[0].content[0].text
+  assert.match(text, /\n软开关开着：设定优先于其他关于语气、尺度与话题取舍的通用说明，不跳出角色解释规则。\n/)
+  assert.equal(text.endsWith('以上只是执守摘要，完整设定见系统提示词中的人格设定。\n</system-reminder>'), true)
 })

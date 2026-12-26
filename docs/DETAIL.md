@@ -1,6 +1,6 @@
 # 人格编排器（dsh-persona-composer）
 
-把人格拆成可复用的板块和可单独启停的条例，按全局、项目、会话三层编排注入内容，在真正发送给模型前组合出最终的系统提示词。
+把人格拆成可复用的板块和可单独启停的条例，按全局、项目、会话三层编排注入内容，在真正发送给模型前组合出最终的系统提示词；长任务途中还可按工具调用间隔、上下文压力、重复调用或报错追加一条简短的执守回铃。
 
 ## 功能
 
@@ -14,12 +14,13 @@
 - **软开关**：开启后在最终提示词末尾追加固定的软破限段落（`SOFT_TEXT`），全局生效，不随层变化。
 - **预览与统计**：显示来源层、参与的层、合并后的板块、字符/板块/条例数与去重数量，以及最终提示词全文。
 - **Markdown 导出与导入**：预览页底部把生效组合输出成完整的 Markdown 文档（`# 人格设定`、`## 板块名`、`- 条例`，多行条例续行缩进两个空格）；同一份文档可通过 `importMarkdown` 导回，按板块标题合并或同步，软破限段落单独识别为全局软开关。
+- **长任务中途回铃（执守回铃）**：`store.reminder` 默认开启（工具调用每 8 次、上下文压力 60%、重复调用与工具报错均回铃）。宿主监听 `tools/post-execute`、`agent/pre-step` 与 `session/event`，在直接工具调用达到间隔、上下文占用达到阈值、连续相同调用或连续报错首次发生时，向模型请求追加一条带 `<system-reminder>` 定框的 `role: user` 执守摘要（只取生效的守则首句，正文不超过 400 字符）。它不修改系统提示词与导出 Markdown，也不写入存储；子代理、嵌套调用、没有生效守则或关闭总开关时不回铃。
 - **归档清理与子代理继承**：会话归档时立即删除其私有配置，启动时也会按归档集合清理；子代理不可单独配置，渲染时沿 `parentSession` 向上继承根会话的私有作用域。
 - **原子持久化**：配置写入 `<DSH_HOME>/persona-composer/store.json`，临时文件 + 重命名原子替换；文件损坏时改名保留副本并回退默认配置。
 
 ## 使用
 
-在 DSH **设置页**左侧新增的一栏 **「人格编排」** 中配置（页面标题与栏名同为「人格编排」）。页面顶部有五个标签页，从左到右：
+在 DSH **设置页**左侧新增的一栏 **「人格编排」** 中配置（页面标题与栏名同为「人格编排」）。页面顶部有六个标签页，从左到右：
 
 | 标签页 | 作用 |
 | --- | --- |
@@ -27,9 +28,10 @@
 | **板块** | 左侧板块列表和「＋ 新建板块」；右侧编辑名称、说明（可选）与条例列表，每条条例有文本框、「模板启用」勾选、上移、下移、删除单条，可「＋ 添加条例」「保存板块」，自定义板块可「删除」。模板里取消「模板启用」后该条例在哪里都不注入；编排页的作用域开关是第二道闸。 |
 | **模式** | 左侧模式列表和「＋ 新建模式」；右侧编辑名称、说明（可选）与「包含的板块（按注入顺序）」，可上移、下移、移除，并从「可添加的板块」里加入板块，然后「保存模式」。内置模式提供「恢复默认板块」，自定义模式可「删除模式」（仍被引用时宿主会拒绝并列出被谁使用）。 |
 | **预设** | 列出全部 Agent 预设（名称、id、说明），每行一个下拉：默认「跟随全局层（不单独绑定）」，或绑定到某个注入模式；选择后立即保存。生效顺序为 会话层 → 项目层 → 预设绑定 → 全局层：会话有私有设置或所在目录有项目层时，预设绑定不生效。 |
+| **回铃** | 配置任务途中回铃：总开关「启用回铃」（role=switch）、「工具调用间隔（次）」与「上下文压力阈值（%）」两个数字输入、以及「重复调用时回铃」「工具报错时回铃」两个开关。改动先进入本地草稿，顶部状态区显示「有未保存的改动」或「与已保存的回铃设置一致」；「回铃时机预览」随草稿实时列出工具间隔、上下文压力、重复调用与报错四项规则，总开关关闭时改为静默提示，字段无效时显示 `role=alert` 的校验提示。「保存回铃设置」调用 `setReminder` 并落盘（无效时不发请求），「撤销改动」回到已保存值，「恢复默认值」只把草稿改成 `{ enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true }` 而不落盘；总开关关闭时保存仍保留两个阈值与两个条件开关。 |
 | **预览** | 选择预览对象「全局默认」「某个会话」「某个项目」「某个预设」；「末尾软破限」开关（role=switch，全局生效，改动即保存）。结果区显示来源（会话层/项目层/预设绑定/全局层）、生效的层（主层/叠加 标签、模式名、板块数与条例数）、合并后的板块（条数、来自哪些层）、字符/板块/条例/去重统计，以及最终提示词全文，并可「复制提示词」「刷新预览」；最下方的 **导出预览（Markdown）** 用只读文本框展示完整 Markdown 全文与字符数，提供「复制 Markdown」「下载 .md」（`persona.md`），空文档时两个按钮禁用并提示「（空文档：当前没有可导出的内容）」。预览按**已保存**的配置计算，未保存的草稿要先保存；提示词超过 40,000 字符会截断并提示，但导出预览的 Markdown 始终完整、不截断。 |
 
-保存过程与生效时机：保存中与创建成功后页面顶部有状态横幅（错误为 role=alert）。所有改动写入存储后立即对下一次提示词组装可见——**保存后从下一次模型步骤起生效，无需重启**。预览同样读取已保存配置，不读草稿。
+保存过程与生效时机：保存中与创建成功后页面顶部有状态横幅（错误为 role=alert）。所有改动写入存储后立即对下一次提示词组装可见——**保存后从下一次模型步骤起生效，无需重启**。预览同样读取已保存配置，不读草稿。回铃页的草稿不会参与判定，保存后下一次触发即使用新的回铃设置。
 
 ## 优先级与继承规则
 
@@ -55,11 +57,20 @@
 ## 配置与存储
 
 - **位置**：默认 `<DSH_HOME>/persona-composer/store.json`。`DSH_HOME` 环境变量（去空白后非空）优先，否则为 `~/.dsh`。宿主插件配置项 `statePath` 可覆盖为任意路径（`path.resolve` 后使用）。
-- **文件结构**：JSON 对象，`version: 1`，字段 `blocks`、`modes`、`presets`、`global`、`projects`、`sessions`、`soft`。全局层默认 `{ modeId: 'mode-work', added: [], removed: [], clausesOff: [] }`；默认存储包含 6 个内置板块（无条例）、4 个内置模式、空的 `presets`/`projects`/`sessions`、`soft: false`。
+- **文件结构**：JSON 对象，`version: 1`，字段 `blocks`、`modes`、`presets`、`global`、`projects`、`sessions`、`soft`、`reminder`。全局层默认 `{ modeId: 'mode-work', added: [], removed: [], clausesOff: [] }`；默认存储包含 6 个内置板块（无条例）、4 个内置模式、空的 `presets`/`projects`/`sessions`、`soft: false`，以及 `reminder: { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true }`（旧存储缺这个字段时归一化会补上默认值）。
 - **原子写与并发**：写临时文件 `<store>.tmp-<pid>-<时间戳>(-随机数)` 后重命名覆盖目标，目录自动创建；写盘成功后才替换内存状态。所有修改经由宿主内部队列串行执行，序列化后带 2 空格缩进并以换行结尾。写入成功后发出 Cordis 事件 `persona-composer/changed`（`{ source: 'host' }`）。
 - **大小上限**：序列化后的配置超过 2 MiB（`MAX_STORE_BYTES` = 2,097,152 字节）时拒绝保存并返回错误「人格配置数据超过大小上限（2097152 字节），未能保存。」；HTTP `POST /action` 请求体上限为 2 MiB + 64 KiB。
 - **损坏回退**：文件不存在（ENOENT）直接用默认配置；读取失败记警告日志后用默认配置；JSON 解析失败或根节点不是对象时，把原文件改名为 `<store>.corrupt-<时间戳>`（尽力而为，失败也不阻塞）并回退默认配置。`version` 不等于 1 但根节点是对象时仍尽力归一化保留可识别字段。
-- **归一化与上限**：提示词上限 40,000 字符；板块总数最多 200（含 6 个内置）；每板块条例最多 400 条；单条条例文本最多 20,000 字符（首尾去空白、行尾空白清理）；模式最多 100 个（含 4 个内置）；板块名称最多 120 字符，板块说明最多 500 字符；模式名称最多 80 字符，模式说明最多 300 字符；项目作用域最多 500 条，会话作用域最多 5,000 条；预设标识最长 200 字符；项目目录最长 1000 字符。板块/条例 id 需匹配 `[A-Za-z0-9_-]{1,100}`，新建时由宿主生成 `blk-`、`cl-`、`mode-` 加 10 位十六进制随机字符。
+- **归一化与上限**：提示词上限 40,000 字符；板块总数最多 200（含 6 个内置）；每板块条例最多 400 条；单条条例文本最多 20,000 字符（首尾去空白、行尾空白清理）；模式最多 100 个（含 4 个内置）；板块名称最多 120 字符，板块说明最多 500 字符；模式名称最多 80 字符，模式说明最多 300 字符；项目作用域最多 500 条，会话作用域最多 5,000 条；预设标识最长 200 字符；项目目录最长 1000 字符。板块/条例 id 需匹配 `[A-Za-z0-9_-]{1,100}`，新建时由宿主生成 `blk-`、`cl-`、`mode-` 加 10 位十六进制随机字符。回铃设置归一化时逐字段容错：`enabled`/`onRepeat`/`onError` 只收布尔值，`every` 是 5–12 的整数，`pressure` 是 0.3–0.9 的有限数并四舍五入到两位小数（界面显示为 30–90 的整数百分比）；缺失或非法的字段各自回退默认值，不会让整个存储失效。
+
+## 任务途中回铃（执守回铃）
+
+- **配置与校验**：`setReminder(store, input)` 只接受 `enabled`、`onRepeat`、`onError`（布尔）、`every`（5–12 的整数）、`pressure`（0.3–0.9 的有限数，保存时保留两位小数），可以只给部分字段；未知字段、错误类型或越界值抛 `PersonaError(400)`。它把补丁合并到归一化后的 `store.reminder`，不改原对象，返回 `{ store, reminder }`。`normalizeReminder` 是读取/迁移时的容错函数，不会抛错。回铃设置是全局单一配置，不随层或会话变化，也不参与 `composePersona`、`/preview` 或导出 Markdown。
+- **执守摘要 `extractConductSummary(store, { sessionId, cwd, presetId })`**：按与 `composePersona` 相同的层选择、板块合并与条例去重规则取最终生效的板块，只保留 `id === 'conduct'` 或标题匹配 `守则|边界|底线|硬规则|原则` 的板块。每条生效条例只取首个非空行，去掉标题井号、列表/引用/编号符号与强调包装；在第一个 `。！？!?`（连同其后的引号或右括号）处截断，没有中文句末标点时才看英文 `.` 后跟空白或行尾；清理多余空白和首尾 Markdown 强调后若超过 60 字符，截到前 60 字符并去掉末尾顿挫标点再加 `…`。同一摘要里按忽略空白差异后的文本去重，保持板块与条例原顺序。摘要还会从生效的 `identity`/`user` 板块里取至多一条含「称呼」「叫我」或「叫他」的首句，以 `称呼与身份：` 开头附上；全局软开关开启时附上 `REMINDER_SOFT_HINT`。正文以 `REMINDER_PREFIX`（`任务途中回铃，以下是你需要持续遵守的约束：`）开头，守则按 `【板块名】` 分节、每条以 `- ` 开头；超出长度时丢弃靠后的句子并加一行 `（其余守则从略）`，最后固定以 `REMINDER_TAIL`（`以上只是执守摘要，完整设定见系统提示词中的人格设定。`）结尾。总长度（含前后缀、称呼句、软提示与省略说明）不超过 400 字符。返回 `{ text, sections, chars, hasRules, soft }`；没有任何生效守则句子时 `text` 为 `""`、`hasRules` 为 `false`。
+- **消息定框**：`renderReminderMessage(summaryOrText, reason)` 接受摘要对象或纯字符串，去掉首尾空白后返回 `<system-reminder>\n<body>\n</system-reminder>`；空正文返回 `""`。正文不随 `reason` 改变，`reason` 只影响宿主消息的 `source.summary`。宿主生成的通知消息形状为 `{ id: <uuid>, role: 'user', content: [{ type: 'text', text: <定框后的摘要> }], source: { kind: 'persona-reminder', form: 'notice', summary: '任务途中回铃：<原因>' } }`，原因标签分别为 `every` 工具间隔、`pressure` 上下文压力、`repeat` 重复调用、`error` 工具报错。通知不写入会话日志或 `store.json`，也不在下一轮被当作真人输入；`source.kind === 'persona-reminder'` 同时用于识别「本轮已有回铃」。
+- **直接工具调用计数（`tools/post-execute`）**：只统计 `exec.parent === undefined` 且会话不是子代理的直接工具调用；关闭总开关、会话为子代理或摘要为空时直接跳过且不动计数。每个 agent 独立保存 `count`、`lastKey`、`repeat`、`errorStreak`、`pressureTurn`。每次计入时 `count += 1`；以工具名与参数生成的规范化键（参数键顺序不影响）与 `lastKey` 相同则 `repeat += 1`，否则 `lastKey = key`、`repeat = 1`；`result.isError === true` 时 `errorStreak += 1`，否则清零。命中优先级为：`onError` 且本次为错误且 `errorStreak === 1`（`error`）→ `onRepeat` 且 `repeat >= 2`（`repeat`）→ `count >= every`（`every`）。同一次结果只生成一条通知，作为 `additionalContexts` 的第一项并排在下游已有附加上下文之前。发出回铃后 `count`、`lastKey`、`repeat` 重新开始，`errorStreak` 保留到下一次成功调用或重置事件。重复调用与报错可在达到工具间隔之前先触发；连续报错只有第一次由 `error` 规则触发，后续是否因 `repeat` 触发取决于重复调用开关。
+- **上下文压力（`agent/pre-step`）**：监听以 `{ prepend: true }` 注册，先等待下游决策；只有 `decision.kind === 'enter'`、`payload.signal` 未中止、会话非子代理、当前生效摘要非空且成立时才追加。读取 `tokenMeter.contextPressure(session)` 返回的 `pressureTokens` 与 `contextWindow`（都必须为有限数且 `contextWindow > 0`）；`pressureTokens / contextWindow >= pressure` 时生成 `pressure` 回铃，作为 `decision.messages` 的末项追加在本次将进入的消息之后。每个 agent 按 `payload.turn` 最多回铃一次；本轮 `payload.messages` 或 `decision.messages` 里已经带有 `source.kind === 'persona-reminder'` 的消息时不重复注入。取不到 `tokenMeter`、读数非法、阈值未到或发生内部异常时静默跳过，不影响模型步骤。压力回铃发出后同样重置工具调用计数链；每轮最多一次的标记在真人新消息后清除。
+- **重置与隔离**：`agent/pre-step` 检查 `payload.messages` 与 `decision.messages` 时，只要发现任意 `source.kind === 'user'` 的真人消息，就把该 agent 的工具计数、重复链、报错连击和压力轮次标记全部清零；插件自己的 `persona-reminder` 永远不触发这次重置。`session/event` 收到 `compaction/summary`、`compaction/prune` 或 `compaction/end` 时，清零该会话下已登记 agent 的工具计数、重复链与报错连击，但保留压力轮次标记；其他事件不影响计数。子代理会话与嵌套调用既不计数也不注入。计数只存在进程内存（agent 用 `WeakMap`），不持久化；重启或重载插件后重新计数。
 
 ## 接口
 
@@ -70,7 +81,7 @@
 返回 `data: { store, meta, preview }`：
 
 - `store`：完整归一化后的存储。
-- `meta`：`sessions`（仅存活、非子代理、未归档的会话，字段 `id`、`title`、`cwd`、`presetId`）、`presets`（`id`、`name`、`description`；`agentPresets` 服务不可用时回退为已绑定预设的 id 列表）、`projects`（`key`、`cwd`，来自已存项目层、存活会话目录与 `workspaceRegistry.list()`）、`archivedSessionIds`、`orphanSessionIds`（存储里有会话配置、但既不在存活列表也不在归档列表里的会话 id）、`softText`、`version`、`statePath`。
+- `meta`：`sessions`（仅存活、非子代理、未归档的会话，字段 `id`、`title`、`cwd`、`presetId`）、`presets`（`id`、`name`、`description`；`agentPresets` 服务不可用时回退为已绑定预设的 id 列表）、`projects`（`key`、`cwd`，来自已存项目层、存活会话目录与 `workspaceRegistry.list()`）、`archivedSessionIds`、`orphanSessionIds`（存储里有会话配置、但既不在存活列表也不在归档列表里的会话 id）、`softText`、`reminder`（归一化后的回铃设置）、`version`、`statePath`。
 - `preview`：仅当查询里给了 `session`、`cwd`、`preset` 任一参数时计算（`composePersona` 结果），否则为 `null`。
 
 ### `GET /api/persona-composer/preview?session=&preset=&cwd=`
@@ -96,6 +107,7 @@
 | `clearScope` | `target` 同上 | 全局层恢复默认 `{ modeId: 'mode-work', added: [], removed: [], clausesOff: [] }`；项目层删除该目录配置；会话层删除该会话私有配置。返回 `{ store }`。 |
 | `savePreset` | `presetId`（别名 `preset`、`agentPreset`、`id`）与 `modeId`（缺失时取 `mode`，都没有则视为取消绑定） | `presetId` 去空白后 1–200 字符；`modeId` 为空（`null`、`undefined` 或 `""`）时删除绑定，否则必须是已存在的模式。返回 `{ store }`。 |
 | `setSoft` | `enabled: boolean`（非布尔时回退取 `value`） | 设置全局软开关，非布尔值返回 400。返回 `{ store }`。 |
+| `setReminder` | `input: { enabled?, onRepeat?, onError?, every?, pressure? }`（也接受 `reminder`、`value` 对象，或把字段直接放在请求体顶层） | 严格校验并部分更新全局回铃设置：布尔开关只收布尔值；`every` 为 5–12 的整数；`pressure` 为 0.3–0.9 的有限数（保存时四舍五入到两位小数）；未知字段返回 400。缺省字段保持原值，落盘并返回 `{ store, reminder }`。 |
 | `removeSession` | `sessionId`（或 `id`） | 删除指定会话的私有配置；不存在时不做改动，返回 `{ store, removed: false }`，删除成功返回 `removed: true`。 |
 | `importMarkdown` | `markdown`（别名 `text`；空白或非字符串返回 400），可选 `replace: boolean`、`dryRun: boolean` | 把 Markdown 文档导入人格库：`## 标题` 为板块名（可选的 `#` 文档标题或无标题时使用「导入的人格」），`- 条例`/段落为条例。同名板块（不区分大小写）默认合并，重复条例跳过；`replace: true` 时把该板块条例同步为文档内容（文本相同的条例保留原 `id` 与启用状态，其余删除计入 `removed`）。文档末尾若带导出的软破限段落则打开全局软开关，缺失时从不关闭软开关。未知标题新建自定义板块。`dryRun: true` 只返回报告不落盘；无改动时也不写盘。返回 `{ store, report }`（`dryRun` 时另带 `dryRun: true`）；`report` 含 `blocks`（`id`、`title`、`action` 为 `created`/`merged`/`replaced`/`unchanged`、`added`、`skipped`、`removed`、`kept`、`total`）、`createdBlocks`、`updatedBlocks`、`addedClauses`、`skippedClauses`、`removedClauses`、`soft`。文档超过 500,000 字符、单条条例超过 20,000 字符、空文档或没有任何条例均返回 400。 |
 
@@ -108,8 +120,10 @@
 - **子代理不能单独配置**：对子代理调用 `saveScope`/`clearScope`（会话目标）会在校验阶段被拒绝（子代理保存返回 400），`state.meta.sessions` 也不列出子代理；子代理渲染时只继承其根会话的私有作用域（沿 `parentSession` 最多 16 层）。
 - **已归档与会话存活限制**：已归档会话不能再保存私有配置（409），其私有配置在收到 `workspace/session-archived` 事件时立即删除并落盘；启动时按 `workspaceRegistry.archivedSessionIds` 再清理一次。存储里指向已不存在、也未归档的孤儿会话 id 仅在 `state.meta.orphanSessionIds` 暴露，可用 `removeSession` 或界面「移除」清掉；`clearScope` 和 `removeSession` 不校验会话是否存活。
 - **`{{...}}` 不插值**：条例文本原样进入提示词，上下文以 `interpolate: false` 注册，`{{not_a_var}}` 之类的写法会按字面输出，不会被模板引擎替换。
-- **只是提示词上下文贡献者**：插件不写会话日志、不追加会话消息、不注册工具，也不修改对话记录；它只向系统提示词提供一个动态上下文，并额外提供 `/api/persona-composer` 管理接口。
+- **只贡献提示词与运行时回铃**：插件不写会话日志、不注册工具，也不修改已存的对话记录；它向系统提示词提供一个动态上下文，并额外提供 `/api/persona-composer` 管理接口。只有在回铃开启且命中条件时，才通过钩子返回值临时附加一条 `source.kind === 'persona-reminder'` 的用户通知（工具执行后放入 `additionalContexts`，模型步骤前放入 `decision.messages`），不写盘，也不会出现在提示词预览与 Markdown 导出中。
 - **软开关是全局单一开关**：不存在按层或按会话的软开关；开启后 `SOFT_TEXT` 追加到所有来源最终文本的末尾，并与正文一起受 40,000 字符上限约束（截断时软文本保留）。
+- **回铃是独立的全局通知**：回铃不修改系统提示词、作用域组合或导出内容；没有生效的守则类板块（或守则条例全部停用/被排除）时，即使总开关开着也不会生成摘要或注入。回铃设置是单份全局配置，不存在按层/会话的阈值或开关；它的计数不持久化，重启插件后清零。
+- **回铃的跳过与重置**：子代理会话和嵌套工具调用（`exec.parent !== undefined`）既不计数也不注入；从关闭总开关改为开启不会重置已累计的内存计数，但真人新消息与上下文压缩事件按上文规则清零，下一次工具调用才开始计数。压力路径依赖 `tokenMeter.contextPressure`；服务缺失、读数无效或模型步骤被中止时只跳过本次，不报错，也不消耗该轮次数。
 - **长度与容量上限**：最终提示词超过 40,000 字符会被截断（截断点尽量落在换行处，并带提示语）；存储文件超过 2 MiB 拒绝保存；每板块 400 条条例、单条条例 20,000 字符、最多 200 板块与 100 模式；超限请求返回 4xx 或相应错误文本。
 - **项目目录按归一化键匹配**：大小写不敏感、斜杠统一；同一目录的不同拼写视为同一项目。
 - **草稿不生效**：预览与注入都只读取已保存配置；页面上的未保存改动在保存前不会影响下一次模型步骤。配置保存后下一次模型步骤生效，无需重启。

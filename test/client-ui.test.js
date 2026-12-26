@@ -141,7 +141,7 @@ function previewStore() {
 
 // ── 壳与加载 ────────────────────────────────────────────────────────────────
 
-test('App 首次加载：GET /state，标题与五个标签页，默认只激活编排页，不请求预览', async (ctx) => {
+test('App 首次加载：GET /state，标题与六个标签页，默认只激活编排页，不请求预览', async (ctx) => {
   const host = startHost(ctx, { store: seededStore() })
   const renderer = await openApp(ctx, host)
   const root = renderer.root
@@ -150,9 +150,9 @@ test('App 首次加载：GET /state，标题与五个标签页，默认只激活
   assert.deepEqual({ method: host.requests[0].method, url: host.requests[0].url }, { method: 'GET', url: API + '/state' })
   oneByText(root, t('title'), 'h1')
   const tabs = root.findAll((n) => n.type === 'button' && n.props.role === 'tab')
-  assert.deepEqual(tabs.map((x) => textOf(x)), ['编排', '板块', '模式', '预设', '预览'])
-  assert.deepEqual(tabs.map((x) => x.props['aria-selected']), ['true', 'false', 'false', 'false', 'false'])
-  for (const id of ['compose', 'blocks', 'modes', 'presets', 'preview']) {
+  assert.deepEqual(tabs.map((x) => textOf(x)), ['编排', '板块', '模式', '预设', '回铃', '预览'])
+  assert.deepEqual(tabs.map((x) => x.props['aria-selected']), ['true', 'false', 'false', 'false', 'false', 'false'])
+  for (const id of ['compose', 'blocks', 'modes', 'presets', 'reminder', 'preview']) {
     const p = panel(root, id)
     assert.equal(p.props.hidden, id !== 'compose', id + ' 的 hidden')
     assert.equal(p.props['aria-labelledby'], 'pc-tab-' + id)
@@ -184,7 +184,7 @@ test('读取失败时显示错误与重试；重试成功后恢复界面', async
   await press(oneButton(root, t('retry')))
   assert.equal(root.findAll((n) => n.type === 'div' && n.props.role === 'alert').length, 0)
   oneByText(root, t('title'), 'h1')
-  assert.equal(root.findAll((n) => n.type === 'button' && n.props.role === 'tab').length, 5)
+  assert.equal(root.findAll((n) => n.type === 'button' && n.props.role === 'tab').length, 6)
   assert.equal(host.requests.length, 1)
 })
 
@@ -696,6 +696,186 @@ test('预设页：绑定预设到模式立即保存，改回「跟随全局层�
   assert.equal(notice(root, 'ok').length, 1)
 })
 
+// ── 回铃页 ──────────────────────────────────────────────────────────────────
+
+test('回铃页：默认设置与实时预览，无效阈值阻止提交并提示，撤销改动回到已保存值', async (ctx) => {
+  const host = startHost(ctx, { store: createDefaultStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  let p = await openTab(root, 'reminder')
+
+  assert.equal(oneLabel(p, t('reminder.enabled')).props.role, 'switch')
+  assert.equal(oneLabel(p, t('reminder.enabled')).props['aria-checked'], 'true')
+  for (const label of [t('reminder.onRepeat'), t('reminder.onError')]) {
+    assert.equal(oneLabel(p, label).props.role, 'switch')
+    assert.equal(oneLabel(p, label).props['aria-checked'], 'true')
+  }
+  assert.equal(oneLabel(p, t('reminder.every')).props.value, '8')
+  assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '60')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.equal(textOf(stateNode(p)), t('reminder.clean'))
+  assert.equal(oneButton(p, t('reminder.save')).props.disabled, true)
+  assert.equal(oneButton(p, t('reminder.discard')).props.disabled, true)
+  assert.equal(oneButton(p, t('reminder.defaults')).props.disabled, false)
+
+  // 实时预览：四个条件都按当前草稿展开
+  let text = textOf(p)
+  assert.ok(text.includes(t('reminder.previewEvery', { every: 8 })))
+  assert.ok(text.includes(t('reminder.previewPressure', { pressure: 60 })))
+  assert.ok(text.includes(t('reminder.previewRepeatOn')))
+  assert.ok(text.includes(t('reminder.previewErrorOn')))
+  assert.ok(text.includes(t('reminder.previewNote')))
+  assert.equal(text.includes(t('reminder.previewOff')), false)
+  assert.equal(labels(p, t('reminder.every'))[0].props['aria-invalid'], undefined)
+  assert.equal(labels(p, t('reminder.pressure'))[0].props['aria-invalid'], undefined)
+
+  // 间隔越界（13）：不发请求、不清空草稿，错误提示与预览校验同时出现
+  await change(oneLabel(p, t('reminder.every')), '13')
+  p = panel(root, 'reminder')
+  assert.equal(stateNode(p).props.className, 'pc-state dirty')
+  assert.equal(textOf(stateNode(p)), t('reminder.unsaved'))
+  assert.equal(oneButton(p, t('reminder.save')).props.disabled, false)
+  assert.equal(oneButton(p, t('reminder.discard')).props.disabled, false)
+  assert.equal(oneLabel(p, t('reminder.every')).props['aria-invalid'], 'true')
+  assert.ok(textOf(p).includes(t('reminder.previewInvalid')))
+  assert.equal(textOf(p).includes(t('reminder.previewEvery', { every: 13 })), false)
+  assert.ok(textOf(p).includes(t('reminder.previewPressure', { pressure: 60 })))
+  await press(oneButton(p, t('reminder.save')))
+  assert.equal(posts(host).length, 0)
+  assert.equal(host.requests.length, 1, '无效输入不应产生任何请求')
+  assert.ok(textOf(notice(root, 'err').at(-1)).includes(t('reminder.everyInvalid')))
+  assert.equal(oneLabel(panel(root, 'reminder'), t('reminder.every')).props.value, '13')
+
+  // 间隔改回合法值，压力越界（29）：仍然阻止提交
+  await change(oneLabel(panel(root, 'reminder'), t('reminder.every')), '6')
+  await change(oneLabel(panel(root, 'reminder'), t('reminder.pressure')), '29')
+  p = panel(root, 'reminder')
+  assert.notEqual(oneLabel(p, t('reminder.every')).props['aria-invalid'], 'true')
+  assert.equal(oneLabel(p, t('reminder.pressure')).props['aria-invalid'], 'true')
+  assert.ok(textOf(p).includes(t('reminder.previewEvery', { every: 6 })))
+  assert.equal(textOf(p).includes(t('reminder.previewPressure', { pressure: 29 })), false)
+  await press(oneButton(p, t('reminder.save')))
+  assert.equal(posts(host).length, 0)
+  assert.ok(textOf(notice(root, 'err').at(-1)).includes(t('reminder.pressureInvalid')))
+
+  // 撤销：草稿回到已保存默认值，预览恢复，不产生请求
+  await press(oneButton(p, t('reminder.discard')))
+  p = panel(root, 'reminder')
+  assert.equal(oneLabel(p, t('reminder.every')).props.value, '8')
+  assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '60')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.equal(textOf(p).includes(t('reminder.previewInvalid')), false)
+  assert.ok(textOf(p).includes(t('reminder.previewEvery', { every: 8 })))
+  assert.equal(posts(host).length, 0)
+  assert.equal(host.requests.length, 1)
+})
+
+test('回铃页：改阈值与条件后保存 setReminder 落盘；总开关关闭保留阈值且预览改为静默', async (ctx) => {
+  const host = startHost(ctx, { store: createDefaultStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  let p = await openTab(root, 'reminder')
+
+  await change(oneLabel(p, t('reminder.every')), '5')
+  await change(oneLabel(panel(root, 'reminder'), t('reminder.pressure')), '90')
+  await press(oneLabel(panel(root, 'reminder'), t('reminder.onRepeat')))
+  await press(oneLabel(panel(root, 'reminder'), t('reminder.onError')))
+  p = panel(root, 'reminder')
+  let text = textOf(p)
+  assert.ok(text.includes(t('reminder.previewEvery', { every: 5 })))
+  assert.ok(text.includes(t('reminder.previewPressure', { pressure: 90 })))
+  assert.ok(text.includes(t('reminder.previewRepeatOff')))
+  assert.ok(text.includes(t('reminder.previewErrorOff')))
+  assert.equal(posts(host).length, 0, '改动草稿不自动提交')
+
+  await press(oneButton(p, t('reminder.save')))
+  assert.deepEqual(posts(host), [{
+    action: 'setReminder',
+    input: { enabled: true, every: 5, pressure: 0.9, onRepeat: false, onError: false },
+  }])
+  assert.deepEqual(disk(host).reminder, { enabled: true, every: 5, pressure: 0.9, onRepeat: false, onError: false })
+  assert.equal(host.requests.at(-1).method, 'GET')
+  assert.equal(host.requests.at(-1).url, API + '/state')
+  assert.ok(textOf(notice(root, 'ok').at(-1)).includes(t('reminder.saved')))
+  p = panel(root, 'reminder')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.equal(oneButton(p, t('reminder.save')).props.disabled, true)
+  assert.equal(oneLabel(p, t('reminder.every')).props.value, '5')
+  assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '90')
+  assert.equal(oneLabel(p, t('reminder.onRepeat')).props['aria-checked'], 'false')
+  assert.equal(oneLabel(p, t('reminder.onError')).props['aria-checked'], 'false')
+
+  // 关闭总开关：预览只剩静默说明，阈值与两个条件原样保留
+  await press(oneLabel(p, t('reminder.enabled')))
+  p = panel(root, 'reminder')
+  assert.equal(oneLabel(p, t('reminder.enabled')).props['aria-checked'], 'false')
+  assert.equal(stateNode(p).props.className, 'pc-state dirty')
+  assert.ok(textOf(p).includes(t('reminder.previewOff')))
+  assert.equal(textOf(p).includes(t('reminder.previewEvery', { every: 5 })), false)
+  assert.equal(textOf(p).includes(t('reminder.previewPressure', { pressure: 90 })), false)
+  assert.equal(oneLabel(p, t('reminder.every')).props.value, '5')
+  assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '90')
+  assert.equal(oneLabel(p, t('reminder.onRepeat')).props['aria-checked'], 'false')
+  assert.equal(oneLabel(p, t('reminder.onError')).props['aria-checked'], 'false')
+
+  await press(oneButton(p, t('reminder.save')))
+  assert.deepEqual(posts(host)[1], {
+    action: 'setReminder',
+    input: { enabled: false, every: 5, pressure: 0.9, onRepeat: false, onError: false },
+  })
+  assert.deepEqual(disk(host).reminder, { enabled: false, every: 5, pressure: 0.9, onRepeat: false, onError: false })
+  p = panel(root, 'reminder')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.equal(oneLabel(p, t('reminder.enabled')).props['aria-checked'], 'false')
+  assert.ok(textOf(p).includes(t('reminder.previewOff')))
+})
+
+test('回铃页：读取已保存设置，恢复默认值只改草稿不落盘，撤销回到已保存值', async (ctx) => {
+  const store0 = createDefaultStore()
+  store0.reminder = { enabled: false, every: 10, pressure: 0.75, onRepeat: false, onError: true }
+  const host = startHost(ctx, { store: store0 })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  let p = await openTab(root, 'reminder')
+
+  assert.equal(oneLabel(p, t('reminder.enabled')).props['aria-checked'], 'false')
+  assert.equal(oneLabel(p, t('reminder.every')).props.value, '10')
+  assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '75')
+  assert.equal(oneLabel(p, t('reminder.onRepeat')).props['aria-checked'], 'false')
+  assert.equal(oneLabel(p, t('reminder.onError')).props['aria-checked'], 'true')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.ok(textOf(p).includes(t('reminder.previewOff')))
+
+  // 恢复默认值：只改草稿，不发请求
+  await press(oneButton(p, t('reminder.defaults')))
+  p = panel(root, 'reminder')
+  assert.equal(stateNode(p).props.className, 'pc-state dirty')
+  assert.equal(oneLabel(p, t('reminder.enabled')).props['aria-checked'], 'true')
+  assert.equal(oneLabel(p, t('reminder.every')).props.value, '8')
+  assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '60')
+  assert.equal(oneLabel(p, t('reminder.onRepeat')).props['aria-checked'], 'true')
+  assert.equal(oneLabel(p, t('reminder.onError')).props['aria-checked'], 'true')
+  let text = textOf(p)
+  assert.ok(text.includes(t('reminder.previewEvery', { every: 8 })))
+  assert.ok(text.includes(t('reminder.previewPressure', { pressure: 60 })))
+  assert.ok(text.includes(t('reminder.previewRepeatOn')))
+  assert.ok(text.includes(t('reminder.previewErrorOn')))
+  assert.equal(oneButton(p, t('reminder.save')).props.disabled, false)
+  assert.equal(posts(host).length, 0)
+  assert.deepEqual(disk(host).reminder, { enabled: false, every: 10, pressure: 0.75, onRepeat: false, onError: true })
+
+  // 撤销：回到磁盘上的已保存设置
+  await press(oneButton(p, t('reminder.discard')))
+  p = panel(root, 'reminder')
+  assert.equal(stateNode(p).props.className, 'pc-state clean')
+  assert.equal(oneLabel(p, t('reminder.enabled')).props['aria-checked'], 'false')
+  assert.equal(oneLabel(p, t('reminder.every')).props.value, '10')
+  assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '75')
+  assert.equal(oneLabel(p, t('reminder.onRepeat')).props['aria-checked'], 'false')
+  assert.ok(textOf(p).includes(t('reminder.previewOff')))
+  assert.equal(posts(host).length, 0)
+})
+
 // ── 预览页 ──────────────────────────────────────────────────────────────────
 
 test('预览页：切换标签才请求预览，展示来源/层/板块/统计/提示词，软破限开关即时保存并重算', async (ctx) => {
@@ -896,9 +1076,17 @@ test('英文翻译下渲染整套界面：标题、标签页与按钮都走英�
   const root = renderer.root
   oneByText(root, 'Persona Composer', 'h1')
   const tabs = root.findAll((n) => n.type === 'button' && n.props.role === 'tab')
-  assert.deepEqual(tabs.map((x) => textOf(x)), ['Compose', 'Blocks', 'Modes', 'Presets', 'Preview'])
+  assert.deepEqual(tabs.map((x) => textOf(x)), ['Compose', 'Blocks', 'Modes', 'Presets', 'Reminders', 'Preview'])
   oneButton(panel(root, 'compose'), 'Save this layer')
   await press(tabs[1])
   oneButton(panel(root, 'blocks'), T.DICT.en['blocks.new'])
   oneByText(panel(root, 'blocks'), T.DICT.en['blocks.pick'], 'p')
+  await press(root.findAll((n) => n.type === 'button' && n.props.role === 'tab' && n.props.id === 'pc-tab-reminder')[0])
+  const reminderPanel = panel(root, 'reminder')
+  oneButton(reminderPanel, T.DICT.en['reminder.save'])
+  const enabledSwitch = reminderPanel.findAll((n) => n.props && n.props['aria-label'] === T.DICT.en['reminder.enabled'])
+  assert.equal(enabledSwitch.length, 1)
+  assert.equal(enabledSwitch[0].props['aria-checked'], 'true')
+  assert.ok(textOf(reminderPanel).includes(T.DICT.en['reminder.previewEvery'].replace('{every}', '8')))
+  assert.ok(textOf(reminderPanel).includes(T.DICT.en['reminder.previewPressure'].replace('{pressure}', '60')))
 })

@@ -181,6 +181,45 @@ test('readJson：解包 {ok,data}、HTTP 错误带 status、坏 JSON 与空响�
   await assert.rejects(() => T.parsePreviewJson(res(200, '{"ok":false}')), /HTTP 200/)
 })
 
+test('reminderSaved / reminderDraftOf / parseReminderDraft：默认回落、百分比换算与整数边界', () => {
+  assert.deepEqual(T.REMINDER_DEFAULTS, { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true })
+  assert.deepEqual(T.reminderSaved(undefined), T.REMINDER_DEFAULTS)
+  assert.deepEqual(T.reminderSaved('bad'), T.REMINDER_DEFAULTS)
+  // 越界/非整数的字段逐个回落默认值，合法字段原样保留
+  assert.deepEqual(T.reminderSaved({ enabled: false, every: 4, pressure: 0.35, onRepeat: true, onError: false }),
+    { enabled: false, every: 8, pressure: 0.35, onRepeat: true, onError: false })
+  assert.equal(T.reminderSaved({ every: 5.5 }).every, 8)
+  assert.equal(T.reminderSaved({ every: 13 }).every, 8)
+  assert.equal(T.reminderSaved({ pressure: 0.29 }).pressure, 0.6)
+  assert.equal(T.reminderSaved({ pressure: 0.91 }).pressure, 0.6)
+  assert.equal(T.reminderSaved({ pressure: 0.3 }).pressure, 0.3)
+  assert.equal(T.reminderSaved({ pressure: 0.9 }).pressure, 0.9)
+  // 草稿：阈值转成整数百分比字符串；0.35 这类两位小数不因浮点误差掉一格
+  assert.deepEqual(T.reminderDraftOf({ enabled: false, every: 12, pressure: 0.35, onRepeat: false, onError: true }),
+    { enabled: false, every: '12', pressure: '35', onRepeat: false, onError: true })
+  assert.deepEqual(T.reminderDraftOf(undefined), { enabled: true, every: '8', pressure: '60', onRepeat: true, onError: true })
+  // 解析成功：去掉首尾空白、前导零按整数处理，压力由百分比映射为小数
+  const ok = T.parseReminderDraft({ enabled: true, every: ' 05 ', pressure: '90', onRepeat: false, onError: true })
+  assert.deepEqual({ ok: ok.ok, invalid: ok.invalid, value: ok.value }, {
+    ok: true, invalid: {},
+    value: { enabled: true, every: 5, pressure: 0.9, onRepeat: false, onError: true },
+  })
+  assert.equal(ok.value.pressure * 100, 90)
+  for (const bad of ['', ' ', '4', '13', '8.5', 'abc', '-5', '1e1', 'Infinity']) {
+    const parsed = T.parseReminderDraft({ every: bad, pressure: '60' })
+    assert.equal(parsed.ok, false, 'every=' + JSON.stringify(bad))
+    assert.deepEqual(parsed.invalid, { every: true }, 'every=' + JSON.stringify(bad))
+  }
+  for (const bad of ['', ' ', '29', '91', '60.5', '1e2', '-30']) {
+    const parsed = T.parseReminderDraft({ every: '8', pressure: bad })
+    assert.equal(parsed.ok, false, 'pressure=' + JSON.stringify(bad))
+    assert.deepEqual(parsed.invalid, { pressure: true }, 'pressure=' + JSON.stringify(bad))
+  }
+  assert.deepEqual(T.parseReminderDraft({ enabled: false, every: 'x', pressure: 'y', onRepeat: false, onError: false }).invalid, { every: true, pressure: true })
+  // 布尔字段缺失时按默认开启，向下取反只认显式的 false
+  assert.deepEqual(T.parseReminderDraft({}).value, { enabled: true, every: NaN, pressure: NaN, onRepeat: true, onError: true })
+})
+
 // ────────────────────────────────────────────────────────────────────────────
 // apply(ctx)：样式注入、locale 注册与清理、settings.section 插槽
 // ────────────────────────────────────────────────────────────────────────────
