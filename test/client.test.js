@@ -386,3 +386,34 @@ test('saveTextFile 用 Blob 创建 .md 下载并异步 revoke；缺少 DOM 或�
   }
   assert.equal(T.saveTextFile(text, 'persona.md'), false)
 })
+
+test('readMarkdownFile / importReportCounts：Blob.text 优先、FileReader 回退、失败拒绝；报告计数缺省归零', async (t) => {
+  // 1) 现代 File.text()
+  assert.equal(await T.readMarkdownFile({ name: 'a.md', text: async () => '## 个性\n\n- 条例一' }), '## 个性\n\n- 条例一')
+  // 2) 没有 .text() 时走 FileReader
+  const prior = globalThis.FileReader
+  t.after(() => { if (prior === undefined) delete globalThis.FileReader; else globalThis.FileReader = prior })
+  class FakeReader {
+    readAsText(file) { Promise.resolve().then(() => { this.result = '来自 FileReader：' + file.name; this.onload() }) }
+  }
+  globalThis.FileReader = FakeReader
+  assert.equal(await T.readMarkdownFile({ name: 'b.md' }), '来自 FileReader：b.md')
+  class FailingReader {
+    readAsText() { Promise.resolve().then(() => { this.error = new Error('blob 已失效'); this.onerror() }) }
+  }
+  globalThis.FileReader = FailingReader
+  await assert.rejects(() => T.readMarkdownFile({ name: 'c.md' }), /blob 已失效/)
+  // 3) 两者都没有、文件为空：拒绝而不是抛同步错
+  delete globalThis.FileReader
+  await assert.rejects(() => T.readMarkdownFile(null), /no file/)
+  await assert.rejects(() => T.readMarkdownFile({ name: 'd.md' }), /not supported/)
+  // .text() 返回非字符串时收成字符串
+  assert.equal(await T.readMarkdownFile({ text: async () => 42 }), '42')
+
+  // 报告计数：正常、缺字段、负值与非数字
+  assert.deepEqual(T.importReportCounts({ createdBlocks: 2, updatedBlocks: 1, addedClauses: 5, skippedClauses: 3, removedClauses: 4 }),
+    { created: 2, updated: 1, added: 5, skipped: 3, removed: 4 })
+  assert.deepEqual(T.importReportCounts(undefined), { created: 0, updated: 0, added: 0, skipped: 0, removed: 0 })
+  assert.deepEqual(T.importReportCounts({ createdBlocks: -1, updatedBlocks: 'x', addedClauses: NaN, skippedClauses: Infinity }),
+    { created: 0, updated: 0, added: 0, skipped: 0, removed: 0 })
+})
