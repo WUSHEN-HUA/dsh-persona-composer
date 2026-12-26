@@ -1,6 +1,6 @@
 {
   "name": "dsh-persona-composer",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "Compose one DSH persona from reusable blocks and clauses, layered across global, project and session scopes, with modes, preset bindings and a live prompt preview.",

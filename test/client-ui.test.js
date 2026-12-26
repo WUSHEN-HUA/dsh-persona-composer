@@ -8,7 +8,7 @@ import {
   loadClient, zhT, startHost, installFetch, settle, interact, mount, textOf,
   oneByText, allByLabel, press, change, check, h, React,
 } from './helpers/client-harness.js'
-import { createDefaultStore, saveBlock, SOFT_TEXT } from '../lib/model.js'
+import { createDefaultStore, saveBlock, saveScope, SOFT_TEXT } from '../lib/model.js'
 
 const { mod } = await loadClient()
 const T = mod.__test
@@ -710,6 +710,8 @@ test('回铃页：默认设置与实时预览，无效阈值阻止提交并提�
     assert.equal(oneLabel(p, label).props.role, 'switch')
     assert.equal(oneLabel(p, label).props['aria-checked'], 'true')
   }
+  assert.equal(oneLabel(p, t('reminder.softHint')).props.role, 'switch')
+  assert.equal(oneLabel(p, t('reminder.softHint')).props['aria-checked'], 'false', '软提示开关默认关闭')
   assert.equal(oneLabel(p, t('reminder.every')).props.value, '8')
   assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '60')
   assert.equal(stateNode(p).props.className, 'pc-state clean')
@@ -724,6 +726,7 @@ test('回铃页：默认设置与实时预览，无效阈值阻止提交并提�
   assert.ok(text.includes(t('reminder.previewPressure', { pressure: 60 })))
   assert.ok(text.includes(t('reminder.previewRepeatOn')))
   assert.ok(text.includes(t('reminder.previewErrorOn')))
+  assert.ok(text.includes(t('reminder.previewSoftHintOff')))
   assert.ok(text.includes(t('reminder.previewNote')))
   assert.equal(text.includes(t('reminder.previewOff')), false)
   assert.equal(labels(p, t('reminder.every'))[0].props['aria-invalid'], undefined)
@@ -791,9 +794,9 @@ test('回铃页：改阈值与条件后保存 setReminder 落盘；总开关关�
   await press(oneButton(p, t('reminder.save')))
   assert.deepEqual(posts(host), [{
     action: 'setReminder',
-    input: { enabled: true, every: 5, pressure: 0.9, onRepeat: false, onError: false },
+    input: { enabled: true, every: 5, pressure: 0.9, onRepeat: false, onError: false, softHint: false },
   }])
-  assert.deepEqual(disk(host).reminder, { enabled: true, every: 5, pressure: 0.9, onRepeat: false, onError: false })
+  assert.deepEqual(disk(host).reminder, { enabled: true, every: 5, pressure: 0.9, onRepeat: false, onError: false, softHint: false })
   assert.equal(host.requests.at(-1).method, 'GET')
   assert.equal(host.requests.at(-1).url, API + '/state')
   assert.ok(textOf(notice(root, 'ok').at(-1)).includes(t('reminder.saved')))
@@ -821,9 +824,9 @@ test('回铃页：改阈值与条件后保存 setReminder 落盘；总开关关�
   await press(oneButton(p, t('reminder.save')))
   assert.deepEqual(posts(host)[1], {
     action: 'setReminder',
-    input: { enabled: false, every: 5, pressure: 0.9, onRepeat: false, onError: false },
+    input: { enabled: false, every: 5, pressure: 0.9, onRepeat: false, onError: false, softHint: false },
   })
-  assert.deepEqual(disk(host).reminder, { enabled: false, every: 5, pressure: 0.9, onRepeat: false, onError: false })
+  assert.deepEqual(disk(host).reminder, { enabled: false, every: 5, pressure: 0.9, onRepeat: false, onError: false, softHint: false })
   p = panel(root, 'reminder')
   assert.equal(stateNode(p).props.className, 'pc-state clean')
   assert.equal(oneLabel(p, t('reminder.enabled')).props['aria-checked'], 'false')
@@ -843,6 +846,7 @@ test('回铃页：读取已保存设置，恢复默认值只改草稿不落盘�
   assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '75')
   assert.equal(oneLabel(p, t('reminder.onRepeat')).props['aria-checked'], 'false')
   assert.equal(oneLabel(p, t('reminder.onError')).props['aria-checked'], 'true')
+  assert.equal(oneLabel(p, t('reminder.softHint')).props['aria-checked'], 'false', '旧配置没有 softHint 字段时按默认关闭处理')
   assert.equal(stateNode(p).props.className, 'pc-state clean')
   assert.ok(textOf(p).includes(t('reminder.previewOff')))
 
@@ -855,6 +859,8 @@ test('回铃页：读取已保存设置，恢复默认值只改草稿不落盘�
   assert.equal(oneLabel(p, t('reminder.pressure')).props.value, '60')
   assert.equal(oneLabel(p, t('reminder.onRepeat')).props['aria-checked'], 'true')
   assert.equal(oneLabel(p, t('reminder.onError')).props['aria-checked'], 'true')
+  assert.equal(oneLabel(p, t('reminder.softHint')).props['aria-checked'], 'false', '恢复默认值把 softHint 草稿复位为关闭')
+  assert.ok(textOf(p).includes(t('reminder.previewSoftHintOff')))
   let text = textOf(p)
   assert.ok(text.includes(t('reminder.previewEvery', { every: 8 })))
   assert.ok(text.includes(t('reminder.previewPressure', { pressure: 60 })))
@@ -874,6 +880,60 @@ test('回铃页：读取已保存设置，恢复默认值只改草稿不落盘�
   assert.equal(oneLabel(p, t('reminder.onRepeat')).props['aria-checked'], 'false')
   assert.ok(textOf(p).includes(t('reminder.previewOff')))
   assert.equal(posts(host).length, 0)
+})
+
+test('回铃页：软提示开关独立草稿、与全局软开关联动的实时预览、保存/撤销落盘且不改全局软开关', async (ctx) => {
+  // 初始全局 soft = false
+  const host = startHost(ctx, { store: createDefaultStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  let p = await openTab(root, 'reminder')
+  assert.equal(oneLabel(p, t('reminder.softHint')).props['aria-checked'], 'false')
+
+  // 打开软提示草稿：提示「本开关已打开但全局软开关关闭」，不自动保存
+  await press(oneLabel(p, t('reminder.softHint')))
+  p = panel(root, 'reminder')
+  assert.equal(oneLabel(p, t('reminder.softHint')).props['aria-checked'], 'true')
+  assert.equal(textOf(stateNode(p)), t('reminder.unsaved'))
+  assert.ok(textOf(p).includes(t('reminder.previewSoftHintOnIdle')))
+  assert.equal(textOf(p).includes(t('reminder.previewSoftHintOff')), false)
+  assert.equal(posts(host).length, 0)
+
+  // 撤销：草稿回到 false
+  await press(oneButton(p, t('reminder.discard')))
+  p = panel(root, 'reminder')
+  assert.equal(oneLabel(p, t('reminder.softHint')).props['aria-checked'], 'false')
+  assert.ok(textOf(p).includes(t('reminder.previewSoftHintOff')))
+
+  // 重新打开并保存：setReminder input 带 softHint:true，落盘且全局 soft 保持 false
+  await press(oneLabel(p, t('reminder.softHint')))
+  await press(oneButton(panel(root, 'reminder'), t('reminder.save')))
+  await settle(40)
+  assert.deepEqual(posts(host).at(-1), {
+    action: 'setReminder',
+    input: { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true, softHint: true },
+  })
+  assert.equal(disk(host).reminder.softHint, true)
+  assert.equal(disk(host).soft, false, '回铃软提示开关绝不能打开全局软开关')
+  assert.ok(textOf(panel(root, 'reminder')).includes(t('reminder.previewSoftHintOnIdle')))
+
+  // 切到预览页把全局软开关打开，再切回回铃页：预览变为「每条回铃会附带」
+  let pv = await openTab(root, 'preview')
+  await press(oneLabel(pv, t('preview.soft')))
+  await settle(40)
+  assert.equal(disk(host).soft, true)
+  p = await openTab(root, 'reminder')
+  assert.equal(oneLabel(p, t('reminder.softHint')).props['aria-checked'], 'true')
+  assert.ok(textOf(p).includes(t('reminder.previewSoftHintOnActive')), textOf(p))
+
+  // 再关掉软提示并保存：全局 soft 仍为 true，reminder.softHint 变 false
+  await press(oneLabel(p, t('reminder.softHint')))
+  p = panel(root, 'reminder')
+  assert.ok(textOf(p).includes(t('reminder.previewSoftHintOff')))
+  await press(oneButton(p, t('reminder.save')))
+  await settle(40)
+  assert.equal(disk(host).reminder.softHint, false)
+  assert.equal(disk(host).soft, true, '关闭回铃软提示也不影响全局软开关')
 })
 
 // ── 预览页 ──────────────────────────────────────────────────────────────────
@@ -1093,162 +1153,279 @@ test('英文翻译下渲染整套界面：标题、标签页与按钮都走英�
 
 // ── 预览页：导入 Markdown ────────────────────────────────────────────────────
 
-test('预览页导入区：选 .md 文件读入、空内容拦截、一键导入合并落盘并展示导入报告', async (ctx) => {
+function importBox(root) {
+  return panel(root, 'preview').findAll((n) => n.type === 'section' && cls(n).includes('pc-import'))[0]
+}
+function previewRegion(root) {
+  return importBox(root).findAll((n) => n.type === 'div' && cls(n).includes('pc-importpreview'))[0]
+}
+function resultRegion(root) {
+  return importBox(root).findAll((n) => n.type === 'div' && cls(n).includes('pc-importreport') && !cls(n).includes('pc-importpreview'))[0]
+}
+function previewRegionCount(root) {
+  return importBox(root).findAll((n) => n.type === 'div' && cls(n).includes('pc-importpreview')).length
+}
+function resultRegionCount(root) {
+  return importBox(root).findAll((n) => n.type === 'div' && cls(n).includes('pc-importreport') && !cls(n).includes('pc-importpreview')).length
+}
+function importRowOf(region, title) {
+  const rows = region.findAll((n) => n.type === 'div' && cls(n).includes('pc-importrow'))
+  return rows.find((r) => textOf(r.findAll((x) => x.type === 'span' && cls(x).includes('pc-blocktitle'))[0]) === title)
+}
+
+test('预览页导入区：选 .md 文件读入、空内容拦截、先 dryRun 预览再确认导入合并落盘并展示报告', async (ctx) => {
   const host = startHost(ctx, { store: seededStore() })
   const renderer = await openApp(ctx, host)
   const root = renderer.root
-  const p = await openTab(root, 'preview')
-  const box = () => panel(root, 'preview').findAll((n) => n.type === 'section' && cls(n).includes('pc-import'))[0]
-  assert.ok(box(), '预览页应有导入区')
-  oneByText(box(), t('import.title'), 'h3')
+  await openTab(root, 'preview')
+  oneByText(importBox(root), t('import.title'), 'h3')
 
-  // 空内容：点导入只提示，不发请求
-  await press(oneButton(box(), t('import.run')))
+  // 空内容：点预览只提示，不发请求；确认按钮始终禁用
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, true)
+  await press(oneButton(importBox(root), t('import.preview')))
   assert.ok(textOf(notice(root, 'err').at(-1)).includes(t('import.empty')))
   assert.equal(posts(host).length, 0)
 
-  // 文件选择控件：accept 含 .md，onChange 读入文件文本
-  const fileInput = box().findAll((n) => n.type === 'input' && n.props.type === 'file')[0]
+  // 文件选择控件：accept 含 .md，onChange 读入文件文本但不发请求
+  const fileInput = importBox(root).findAll((n) => n.type === 'input' && n.props.type === 'file')[0]
   assert.equal(fileInput.props['aria-label'], t('import.pick'))
   assert.ok(fileInput.props.accept.includes('.md'))
   const md = '# 人格设定\n\n## 角色卡\n\n- 回答前先复述对方的请求。\n- 新的性格条例。\n\n## 风格\n\n- 用短句。\n'
-  const fakeTarget = { files: [{ name: 'my-persona.md', text: async () => md }], value: 'C:\\fakepath\\my-persona.md' }
+  const fakeTarget = { files: [{ name: 'my-persona.md', text: async () => md }], value: 'C://fakepath//my-persona.md' }
   await interact(() => fileInput.props.onChange({ target: fakeTarget }))
   assert.equal(fakeTarget.value, '', '读入后应清空 input，便于重选同一文件')
-  let area = box().findAll((n) => n.type === 'textarea')[0]
+  let area = importBox(root).findAll((n) => n.type === 'textarea')[0]
   assert.equal(area.props.value, md)
   assert.equal(area.props['aria-label'], t('import.input'))
-  assert.ok(textOf(box()).includes(t('import.chars', { n: md.length })))
+  assert.ok(textOf(importBox(root)).includes(t('import.chars', { n: md.length })))
   assert.ok(textOf(notice(root, 'ok').at(-1)).includes('my-persona.md'))
   assert.equal(posts(host).length, 0, '选文件本身不应发任何请求')
 
   // 改文本区：同步更新，仍未发请求
   const edited = md + '\n## 备注\n\n- 手改追加的一条。\n'
   await change(area, edited)
-  assert.equal(box().findAll((n) => n.type === 'textarea')[0].props.value, edited)
+  assert.equal(importBox(root).findAll((n) => n.type === 'textarea')[0].props.value, edited)
   assert.equal(posts(host).length, 0)
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, true, '未预览前不能确认导入')
 
-  // 一键导入：POST importMarkdown（合并模式）→ 落盘 → 报告
-  await press(oneButton(box(), t('import.run')))
+  // 第一步：预览（dryRun）→ 只发 dryRun POST，不落盘，显示预览报告并放开确认按钮
+  await press(oneButton(importBox(root), t('import.preview')))
   await settle(40)
-  assert.deepEqual(posts(host), [{ action: 'importMarkdown', markdown: edited, replace: false }])
+  assert.deepEqual(posts(host), [{ action: 'importMarkdown', markdown: edited, replace: false, applySoft: false, dryRun: true }])
+  const beforeConfirm = disk(host)
+  assert.equal(beforeConfirm.blocks.find((b) => b.title === '角色卡').clauses.length, 2, 'dryRun 预览不得写入磁盘')
+  assert.equal(beforeConfirm.blocks.some((b) => b.title === '风格'), false)
+
+  const pv = previewRegion(root)
+  assert.ok(pv, '点击预览后应出现预览区')
+  assert.equal(pv.props.role, 'region')
+  assert.equal(pv.props['aria-label'], t('import.previewTitle'))
+  assert.ok(textOf(pv).includes(t('import.summary', { created: 2, updated: 1, added: 3, skipped: 1, removed: 0 })), textOf(pv))
+  assert.equal(previewRegionCount(root), 1)
+  assert.equal(resultRegionCount(root), 0)
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, false, '预览匹配当前输入后可确认')
+
+  // 第二步：确认导入 → 真实落盘 → 结果报告替换预览区
+  await press(oneButton(importBox(root), t('import.run')))
+  await settle(40)
+  assert.deepEqual(posts(host).at(-1), { action: 'importMarkdown', markdown: edited, replace: false, applySoft: false, dryRun: false })
   const saved = disk(host)
   const card = saved.blocks.find((b) => b.title === '角色卡')
   assert.equal(card.clauses.length, 3, '角色卡：原有 2 条 + 新增 1 条，重复的跳过')
   assert.ok(card.clauses.some((c) => c.text === '新的性格条例。' && c.enabled !== false))
   assert.ok(card.clauses.some((c) => c.text === '涉及金额时同时给出计算过程。' && c.enabled === false), '已有条例及其停用状态不被改动')
   assert.equal(card.clauses.filter((c) => c.text === '回答前先复述对方的请求。').length, 1)
-  const style = saved.blocks.find((b) => b.title === '风格')
-  assert.ok(style, '未知标题应新建板块')
-  assert.equal(style.clauses.length, 1)
-  assert.equal(style.clauses[0].text, '用短句。')
+  assert.equal(saved.blocks.find((b) => b.title === '风格').clauses[0].text, '用短句。')
   assert.equal(saved.blocks.find((b) => b.title === '备注').clauses[0].text, '手改追加的一条。')
   assert.ok(textOf(notice(root, 'ok').at(-1)).includes(t('import.saved')))
 
-  // 报告：汇总行 + 每条板块的落点
-  const report = box().findAll((n) => n.type === 'div' && cls(n).includes('pc-importreport'))[0]
-  assert.ok(report, '导入后应显示报告')
-  assert.equal(report.props.role, 'region')
+  assert.equal(previewRegionCount(root), 0, '落盘后预览区收起，只留结果报告')
+  const report = resultRegion(root)
+  assert.ok(report, '导入后应显示结果报告')
   const reportText = textOf(report)
   assert.ok(reportText.includes(t('import.summary', { created: 2, updated: 1, added: 3, skipped: 1, removed: 0 })), reportText)
   assert.equal(reportText.includes(t('import.unchangedNote')), false)
-  const rows = report.findAll((n) => n.type === 'div' && cls(n).includes('pc-importrow'))
-  assert.equal(rows.length, 3)
-  const rowOf = (title) => rows.find((r) => textOf(r.findAll((x) => x.type === 'span' && cls(x).includes('pc-blocktitle'))[0]) === title)
-  assert.ok(textOf(rowOf('角色卡')).includes(t('import.action.merged')))
-  assert.ok(textOf(rowOf('角色卡')).includes(t('import.blockCounts', { added: 1, skipped: 1, removed: 0, total: 3 })))
-  assert.ok(textOf(rowOf('风格')).includes(t('import.action.created')))
-  assert.ok(textOf(rowOf('备注')).includes(t('import.action.created')))
+  assert.equal(reportText.includes(t('import.action.created') + ''), true)
+  assert.ok(textOf(importRowOf(report, '角色卡')).includes(t('import.action.merged')))
+  assert.ok(textOf(importRowOf(report, '角色卡')).includes(t('import.blockCounts', { added: 1, skipped: 1, removed: 0, total: 3 })))
+  assert.ok(textOf(importRowOf(report, '风格')).includes(t('import.action.created')))
+  assert.ok(textOf(importRowOf(report, '备注')).includes(t('import.action.created')))
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, true, '结果展示后需重新预览才能再次导入')
 
-  // 导入后预览重新拉取：新建的板块不会自动注入，需要用户到模式或编排里启用
+  // 导入后预览重新拉取：未加入模式的自定义板块不会自动注入
   await settle(40)
   const previewGets = host.requests.filter((r) => r.method === 'GET' && r.url.startsWith(API + '/preview'))
   assert.ok(previewGets.length >= 2, '导入落盘后应重新请求预览')
   const prompt = textOf(panel(root, 'preview').findAll((n) => n.type === 'pre')[0])
   assert.equal(prompt.includes('## 风格'), false, '未启用模式外的板块不应出现在最终提示词里')
 
-  // 同一份再导入一次：全部无变化、无新增，报告里出现未改动说明
-  await press(oneButton(box(), t('import.run')))
+  // 同一份再导入：重新预览 + 确认 → 全部无变化，结果报告出现未改动说明
+  await press(oneButton(importBox(root), t('import.preview')))
   await settle(40)
-  const again = box().findAll((n) => n.type === 'div' && cls(n).includes('pc-importreport'))[0]
+  assert.ok(textOf(previewRegion(root)).includes(t('import.summary', { created: 0, updated: 0, added: 0, skipped: 4, removed: 0 })))
+  await press(oneButton(importBox(root), t('import.run')))
+  await settle(40)
+  const again = resultRegion(root)
   assert.ok(textOf(again).includes(t('import.summary', { created: 0, updated: 0, added: 0, skipped: 4, removed: 0 })), textOf(again))
   assert.ok(textOf(again).includes(t('import.unchangedNote')))
   assert.equal(disk(host).blocks.find((b) => b.title === '角色卡').clauses.length, 3)
 
-  // 清空：文本区清空、报告消失、清空按钮禁用
-  await press(oneButton(box(), t('import.clear')))
-  assert.equal(box().findAll((n) => n.type === 'textarea')[0].props.value, '')
-  assert.equal(box().findAll((n) => n.type === 'div' && cls(n).includes('pc-importreport')).length, 0)
-  oneButton(box(), t('import.clear'))
-  assert.equal(oneButton(box(), t('import.clear')).props.disabled, true)
+  // 清空：文本区清空、预览区与报告消失、清空按钮禁用
+  await press(oneButton(importBox(root), t('import.clear')))
+  assert.equal(importBox(root).findAll((n) => n.type === 'textarea')[0].props.value, '')
+  assert.equal(resultRegionCount(root), 0)
+  assert.equal(previewRegionCount(root), 0)
+  assert.equal(oneButton(importBox(root), t('import.clear')).props.disabled, true)
 })
 
-test('预览页导入区：勾选替换后以文档为准删除多余条例，保留相同条例的停用状态；读取失败只提示不改文本', async (ctx) => {
-  const store0 = seededStore()
-  const host = startHost(ctx, { store: store0 })
+test('预览页导入区：替换预览不先删数据，改动文本或勾选会使旧预览失效、禁止确认；读取失败只提示', async (ctx) => {
+  const host = startHost(ctx, { store: seededStore() })
   const renderer = await openApp(ctx, host)
   const root = renderer.root
   await openTab(root, 'preview')
-  const box = () => panel(root, 'preview').findAll((n) => n.type === 'section' && cls(n).includes('pc-import'))[0]
 
   // 读取失败：提示错误，文本区与已选文件名保持原样，不发请求
-  const fileInput = box().findAll((n) => n.type === 'input' && n.props.type === 'file')[0]
+  const fileInput = importBox(root).findAll((n) => n.type === 'input' && n.props.type === 'file')[0]
   await interact(() => fileInput.props.onChange({ target: { files: [{ name: 'broken.md', text: async () => { throw new Error('文件被占用') } }] } }))
   assert.ok(textOf(notice(root, 'err').at(-1)).includes(t('import.readFail') + '文件被占用'))
-  assert.equal(box().findAll((n) => n.type === 'textarea')[0].props.value, '')
+  assert.equal(importBox(root).findAll((n) => n.type === 'textarea')[0].props.value, '')
   assert.equal(posts(host).length, 0)
 
   // 未选文件（files 为空）直接忽略
   await interact(() => fileInput.props.onChange({ target: { files: [] } }))
   assert.equal(posts(host).length, 0)
 
-  // 粘贴文本进入替换模式
+  // 粘贴文本进入替换模式；第 0 个勾选框是 replace，第 1 个是 applySoft（默认不勾）
   const md = '## 角色卡\n\n- 保留的新条例。\n- 涉及金额时同时给出计算过程。\n'
-  const area = box().findAll((n) => n.type === 'textarea')[0]
-  await change(area, md)
-  const replaceBox = box().findAll((n) => n.type === 'input' && n.props.type === 'checkbox')[0]
-  assert.equal(replaceBox.props.checked, false)
-  await check(replaceBox, true)
-  assert.equal(box().findAll((n) => n.type === 'input' && n.props.type === 'checkbox')[0].props.checked, true)
+  await change(importBox(root).findAll((n) => n.type === 'textarea')[0], md)
+  let checks = importBox(root).findAll((n) => n.type === 'input' && n.props.type === 'checkbox')
+  assert.equal(checks.length, 2)
+  assert.equal(checks[0].props.checked, false)
+  assert.equal(checks[1].props.checked, false, '允许打开软开关默认不勾选')
+  await check(checks[0], true)
   assert.equal(posts(host).length, 0, '粘贴与勾选都不应发请求')
 
-  await press(oneButton(box(), t('import.run')))
+  await press(oneButton(importBox(root), t('import.preview')))
   await settle(40)
-  assert.deepEqual(posts(host), [{ action: 'importMarkdown', markdown: md, replace: true }])
-  const card = disk(host).blocks.find((b) => b.title === '角色卡')
-  assert.deepEqual(card.clauses.map((c) => [c.text, c.enabled]), [
-    ['保留的新条例。', true],
-    ['涉及金额时同时给出计算过程。', false],
-  ])
-  const report = box().findAll((n) => n.type === 'div' && cls(n).includes('pc-importreport'))[0]
-  const reportText = textOf(report)
-  assert.ok(reportText.includes(t('import.summary', { created: 0, updated: 1, added: 1, skipped: 0, removed: 1 })), reportText)
-  assert.ok(reportText.includes(t('import.action.replaced')))
-  assert.ok(reportText.includes(t('import.blockCounts', { added: 1, skipped: 0, removed: 1, total: 2 })))
-  assert.equal(reportText.includes(t('import.unchangedNote')), false)
+  assert.deepEqual(posts(host), [{ action: 'importMarkdown', markdown: md, replace: true, applySoft: false, dryRun: true }])
+  assert.equal(disk(host).blocks.find((b) => b.title === '角色卡').clauses.length, 2, '替换预览也不得先删原条例')
+  assert.ok(textOf(previewRegion(root)).includes(t('import.summary', { created: 0, updated: 1, added: 1, skipped: 0, removed: 1 })))
+  assert.ok(textOf(previewRegion(root)).includes(t('import.action.replaced')))
 
-  // 取消替换后再导入同一份：不删东西，只合并
-  await check(box().findAll((n) => n.type === 'input' && n.props.type === 'checkbox')[0], false)
-  assert.equal(box().findAll((n) => n.type === 'div' && cls(n).includes('pc-importreport')).length, 0, '改动输入后旧报告应清掉')
-  await press(oneButton(box(), t('import.run')))
+  // 改动文本 → 旧预览失效：显示提示且确认按钮禁用，即使触发 onClick 也不会发写请求
+  const editedAgain = md + '- 预览之后多加的一句。\n'
+  await change(importBox(root).findAll((n) => n.type === 'textarea')[0], editedAgain)
+  assert.ok(textOf(previewRegion(root)).includes(t('import.stalePreview')))
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, true)
+  await press(oneButton(importBox(root), t('import.run')))
+  assert.equal(posts(host).length, 1, '失效预览不允许落盘')
+  assert.equal(disk(host).blocks.find((b) => b.title === '角色卡').clauses.length, 2)
+
+  // 勾选改动同样使预览失效
+  await change(importBox(root).findAll((n) => n.type === 'textarea')[0], md)
+  await press(oneButton(importBox(root), t('import.preview')))
   await settle(40)
-  assert.equal(posts(host)[1].replace, false)
-  const after = disk(host).blocks.find((b) => b.title === '角色卡')
-  assert.equal(after.clauses.length, 2, '合并模式不删除')
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, false)
+  await check(importBox(root).findAll((n) => n.type === 'input' && n.props.type === 'checkbox')[0], false)
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, true, '改动 replace 勾选后必须重新预览')
+
+  // 重新预览（合并模式）再确认：不删东西，只合并
+  await press(oneButton(importBox(root), t('import.preview')))
+  await settle(40)
+  await press(oneButton(importBox(root), t('import.run')))
+  await settle(40)
+  assert.deepEqual(posts(host).at(-1), { action: 'importMarkdown', markdown: md, replace: false, applySoft: false, dryRun: false })
+  const card = disk(host).blocks.find((b) => b.title === '角色卡')
+  assert.equal(card.clauses.length, 3, '合并模式不删除已有条例，仅追加 1 条新条例')
+  assert.ok(resultRegion(root) && textOf(resultRegion(root)).includes(t('import.action.merged')))
 })
 
-test('预览页导入区：带软破限段落的文档导入后报告注明已识别软开关', async (ctx) => {
+test('预览页导入区：同名并入当前已启用内置板块时预览给出立即生效警告；预览对象变化时按目标范围重算', async (ctx) => {
+  let store = createDefaultStore()
+  // 会话 s-live 绑定自定义空模式 mode-custom（不含任何板块）
+  store = saveScope(store, { kind: 'session', sessionId: 's-live' }, { modeId: 'mode-custom', added: [], removed: [] }).store
+  const host = startHost(ctx, { store })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  await openTab(root, 'preview')
+
+  const md = '## 个性\n\n- 新口吻。\n\n## 约定\n\n- 新约定。\n\n## 全新板块\n\n- 新内容。'
+  await change(importBox(root).findAll((n) => n.type === 'textarea')[0], md)
+  await press(oneButton(importBox(root), t('import.preview')))
+  await settle(40)
+
+  // 默认预览对象是全局默认（mode-work 含「个性」，不含「约定」）
+  let pv = previewRegion(root)
+  assert.ok(textOf(pv).includes(t('import.activeWarn', { titles: '个性' })), textOf(pv))
+  assert.equal(textOf(pv).includes(t('import.activeBadge')) && textOf(importRowOf(pv, '个性')).includes(t('import.activeBadge')), true)
+  assert.equal(textOf(importRowOf(pv, '约定')).includes(t('import.activeBadge')), false)
+  assert.equal(textOf(importRowOf(pv, '全新板块')).includes(t('import.activeBadge')), false)
+  // 未确认前磁盘不动
+  assert.equal(disk(host).blocks.find((b) => b.id === 'personality').clauses.length, 0)
+
+  // 切换预览对象为会话 s-live（mode-custom 不含个性）：个性在该目标不启用，但在全局默认启用
+  const targetSelect = oneLabel(panel(root, 'preview'), t('preview.target'))
+  await change(targetSelect, 'session:s-live')
+  await settle(40)
+  // 切换预览对象后旧预览的 query 不再匹配 → 确认禁用
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, true)
+  await press(oneButton(importBox(root), t('import.preview')))
+  await settle(40)
+  assert.equal(posts(host).at(-1).session, 's-live')
+  pv = previewRegion(root)
+  assert.equal(textOf(pv).includes(t('import.activeWarn', { titles: '个性' })), false)
+  assert.ok(textOf(pv).includes(t('import.activeGlobalWarn', { titles: '个性' })), textOf(pv))
+  assert.equal(textOf(importRowOf(pv, '个性')).includes(t('import.activeBadge')), false)
+})
+
+test('预览页导入区：带软破限段落的文档默认不改软开关并明确提示；勾选允许后确认导入才开启', async (ctx) => {
   const host = startHost(ctx, { store: createDefaultStore() })
   const renderer = await openApp(ctx, host)
   const root = renderer.root
   await openTab(root, 'preview')
-  const box = () => panel(root, 'preview').findAll((n) => n.type === 'section' && cls(n).includes('pc-import'))[0]
   const md = '# 人格设定\n\n## 个性\n\n- 新条例。\n\n' + SOFT_TEXT + '\n'
-  await change(box().findAll((n) => n.type === 'textarea')[0], md)
-  await press(oneButton(box(), t('import.run')))
+  await change(importBox(root).findAll((n) => n.type === 'textarea')[0], md)
+
+  // 默认不勾选：预览提示不动软开关；确认导入后 soft 仍为 false，软文本也不进条例
+  await press(oneButton(importBox(root), t('import.preview')))
   await settle(40)
-  assert.equal(disk(host).soft, true)
-  const reportText = textOf(box().findAll((n) => n.type === 'div' && cls(n).includes('pc-importreport'))[0])
-  assert.ok(reportText.includes(t('import.softNote')))
-  assert.equal(disk(host).blocks.find((b) => b.title === '个性').clauses[0].text, '新条例。')
+  assert.ok(textOf(previewRegion(root)).includes(t('import.softSkipNote')), textOf(previewRegion(root)))
+  assert.equal(textOf(previewRegion(root)).includes(t('import.softWillOn')), false)
+  await press(oneButton(importBox(root), t('import.run')))
+  await settle(40)
+  assert.equal(disk(host).soft, false, '默认导入绝不能打开全局软开关')
+  const pBlock = disk(host).blocks.find((b) => b.title === '个性')
+  assert.equal(pBlock.clauses[0].text, '新条例。')
+  assert.equal(JSON.stringify(pBlock.clauses).includes('这段设定优先于'), false)
+  assert.ok(textOf(resultRegion(root)).includes(t('import.softSkipNote')))
+
+  // 勾选允许软破限：预览提示「确认后会打开」，磁盘仍是 false；确认后才写为 true
+  await check(checkboxByText(importBox(root), t('import.applySoft')), true)
+  assert.equal(resultRegionCount(root), 0, '改勾选后清掉旧结果报告')
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, true, '改勾选后需重新预览才能确认')
+  await press(oneButton(importBox(root), t('import.preview')))
+  await settle(40)
+  assert.equal(posts(host).at(-1).applySoft, true)
+  assert.ok(textOf(previewRegion(root)).includes(t('import.softWillOn')), textOf(previewRegion(root)))
+  assert.equal(disk(host).soft, false, '预览阶段仍不能打开软开关')
+  await press(oneButton(importBox(root), t('import.run')))
+  await settle(40)
+  assert.equal(disk(host).soft, true, '显式勾选并确认后才打开全局软开关')
+  assert.ok(textOf(resultRegion(root)).includes(t('import.softDidOn')))
+})
+
+test('预览页导入区：非法 Markdown 预览失败只弹错误提示、不落盘也不放开确认按钮', async (ctx) => {
+  const host = startHost(ctx, { store: createDefaultStore() })
+  const renderer = await openApp(ctx, host)
+  const root = renderer.root
+  await openTab(root, 'preview')
+  await change(importBox(root).findAll((n) => n.type === 'textarea')[0], '# 只有标题没有条例')
+  await press(oneButton(importBox(root), t('import.preview')))
+  await settle(40)
+  assert.ok(textOf(notice(root, 'err').at(-1)).includes('没有可导入的条例'), textOf(notice(root, 'err').at(-1)))
+  assert.equal(posts(host).length, 1)
+  assert.equal(posts(host)[0].dryRun, true)
+  assert.equal(previewRegionCount(root), 0)
+  assert.equal(oneButton(importBox(root), t('import.run')).props.disabled, true)
+  assert.equal(disk(host).blocks.every((b) => b.clauses.length === 0), true)
 })

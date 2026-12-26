@@ -22,7 +22,7 @@ function withConduct(clauses, extra = {}) {
 // ── 默认值与 setReminder ────────────────────────────────────────────────────
 
 test('DEFAULT_REMINDER 开箱即用且不可改；新库与迁移库都带上它', () => {
-  assert.deepEqual({ ...DEFAULT_REMINDER }, { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true })
+  assert.deepEqual({ ...DEFAULT_REMINDER }, { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true, softHint: false })
   assert.ok(Object.isFrozen(DEFAULT_REMINDER))
   assert.deepEqual(REMINDER_REASONS, ['every', 'pressure', 'repeat', 'error'])
 
@@ -39,13 +39,15 @@ test('DEFAULT_REMINDER 开箱即用且不可改；新库与迁移库都带上它
 test('normalizeReminder 对缺失/脏值回退默认，合法值原样保留', () => {
   assert.deepEqual(normalizeReminder(null), { ...DEFAULT_REMINDER })
   assert.deepEqual(normalizeReminder('nope'), { ...DEFAULT_REMINDER })
-  assert.deepEqual(normalizeReminder({ enabled: 'yes', every: '8', pressure: '0.6', onRepeat: 1, onError: 0 }), { ...DEFAULT_REMINDER })
+  assert.deepEqual(normalizeReminder({ enabled: 'yes', every: '8', pressure: '0.6', onRepeat: 1, onError: 0, softHint: 'yes' }), { ...DEFAULT_REMINDER })
   assert.deepEqual(normalizeReminder({ every: 4, pressure: 0.3 - 0.01 }), { ...DEFAULT_REMINDER })
   assert.deepEqual(normalizeReminder({ every: 13, pressure: 0.91 }), { ...DEFAULT_REMINDER })
   assert.deepEqual(normalizeReminder({ every: 8.5 }), { ...DEFAULT_REMINDER })
   assert.deepEqual(normalizeReminder({ pressure: NaN, every: Infinity }), { ...DEFAULT_REMINDER })
-  assert.deepEqual(normalizeReminder({ enabled: false, every: 5, pressure: 0.3, onRepeat: false, onError: false }), { enabled: false, every: 5, pressure: 0.3, onRepeat: false, onError: false })
-  assert.deepEqual(normalizeReminder({ every: 12, pressure: 0.9 }), { enabled: true, every: 12, pressure: 0.9, onRepeat: true, onError: true })
+  assert.deepEqual(normalizeReminder({ enabled: false, every: 5, pressure: 0.3, onRepeat: false, onError: false }), { enabled: false, every: 5, pressure: 0.3, onRepeat: false, onError: false, softHint: false })
+  assert.deepEqual(normalizeReminder({ every: 12, pressure: 0.9 }), { enabled: true, every: 12, pressure: 0.9, onRepeat: true, onError: true, softHint: false })
+  assert.deepEqual(normalizeReminder({ softHint: true }), { ...DEFAULT_REMINDER, softHint: true })
+  assert.deepEqual(normalizeReminder({ softHint: false }), { ...DEFAULT_REMINDER, softHint: false })
   // 归一化会把小数压力收成两位小数。
   assert.equal(normalizeReminder({ pressure: 0.555 }).pressure, 0.56)
 })
@@ -53,12 +55,12 @@ test('normalizeReminder 对缺失/脏值回退默认，合法值原样保留', (
 test('setReminder 合并补丁、不改原 store，并返回归一化后的设置', () => {
   const store = withConduct([{ text: '边界一。' }])
   const { store: next, reminder } = setReminder(store, { every: 10, enabled: false })
-  assert.deepEqual(reminder, { enabled: false, every: 10, pressure: 0.6, onRepeat: true, onError: true })
+  assert.deepEqual(reminder, { enabled: false, every: 10, pressure: 0.6, onRepeat: true, onError: true, softHint: false })
   assert.deepEqual(next.reminder, reminder)
   assert.deepEqual(store.reminder, { ...DEFAULT_REMINDER }, '原 store 不应被改动')
 
-  const again = setReminder(next, { pressure: 0.45, onRepeat: false, onError: false, enabled: true })
-  assert.deepEqual(again.reminder, { enabled: true, every: 10, pressure: 0.45, onRepeat: false, onError: false })
+  const again = setReminder(next, { pressure: 0.45, onRepeat: false, onError: false, enabled: true, softHint: true })
+  assert.deepEqual(again.reminder, { enabled: true, every: 10, pressure: 0.45, onRepeat: false, onError: false, softHint: true })
 
   // 通过 normalizeStore 再走一遍不丢设置。
   assert.deepEqual(normalizeStore(JSON.parse(JSON.stringify(again.store))).reminder, again.reminder)
@@ -72,7 +74,7 @@ test('setReminder 对非法输入抛 PersonaError(400)', () => {
     null, 'x', [], 5,
     { every: 4 }, { every: 13 }, { every: 8.5 }, { every: '8' }, { every: NaN }, { every: Infinity },
     { pressure: 0.29 }, { pressure: 0.91 }, { pressure: '0.6' }, { pressure: NaN },
-    { enabled: 'true' }, { enabled: 1 }, { onRepeat: 0 }, { onError: 'no' },
+    { enabled: 'true' }, { enabled: 1 }, { onRepeat: 0 }, { onError: 'no' }, { softHint: 'true' }, { softHint: 1 }, { softHint: null },
     { every: 4, enabled: 'x' },
     { bogus: true },
   ]
@@ -177,7 +179,7 @@ test('单条首句超过 60 字截断并加省略号；摘要正文不超过 400
   for (const clause of cut.sections[0].clauses) assert.ok(cut.text.includes('- ' + clause))
 })
 
-test('贴近真实人格的守则摘要落在 200–400 字，并带软开关提示与固定尾句', () => {
+test('贴近真实人格的守则摘要落在 200–400 字；软提示需 soft 与 reminder.softHint 同时开启才附带', () => {
   let store = withConduct([
     { text: '**收手**：他喊停、他示弱、他认错、他哄到了我，到一种就停，不用等第二遍。' },
     { text: '**汇报给证据**：给结论和完整推理，还要给命令输出、接口返回和文件行号。' },
@@ -187,6 +189,16 @@ test('贴近真实人格的守则摘要落在 200–400 字，并带软开关提
     { text: '不碰密码、Cookie、私聊记录、账号凭据。' },
   ], { identity: '日常叫他「阿月」，亲近叫「夫君」「达令」，玩主仆才叫「主人」。' })
   store = setSoft(store, true).store
+
+  // 默认 reminder.softHint = false：即使全局 soft 已开，回铃也不附软提示
+  const defaultSummary = extractConductSummary(store)
+  assert.equal(defaultSummary.hasRules, true)
+  assert.equal(defaultSummary.soft, true, 'summary.soft 仍如实反映全局软开关')
+  assert.ok(!defaultSummary.text.includes(REMINDER_SOFT_HINT))
+  assert.ok(defaultSummary.text.endsWith(REMINDER_TAIL))
+
+  // 显式打开 reminder.softHint：软开关与软提示同时开启 → 附软提示且 6 条守则全部保留
+  store = setReminder(store, { softHint: true }).store
   const summary = extractConductSummary(store)
   assert.equal(summary.hasRules, true)
   assert.equal(summary.soft, true)
@@ -199,6 +211,20 @@ test('贴近真实人格的守则摘要落在 200–400 字，并带软开关提
   assert.ok(!summary.text.includes('**'))
   assert.ok(!summary.text.includes('<system-reminder>'))
   assert.ok(!summary.text.includes('第二遍。') || summary.text.indexOf('第二遍。') < summary.text.indexOf('汇报给证据'), '只留首句')
+
+  // reminder.softHint 开着但全局 soft 关着：同样不附软提示，summary.soft 为 false
+  const globalOff = extractConductSummary(setSoft(store, false).store)
+  assert.equal(globalOff.soft, false)
+  assert.ok(!globalOff.text.includes(REMINDER_SOFT_HINT))
+
+  // 预算约束：开了软提示后仍不超过 400 字，且软提示保留、靠后守则被截断并带省略说明与固定尾句
+  const heavy = setSoft(setReminder(withConduct(
+    Array.from({ length: 30 }, (_, i) => ({ text: '第' + (i + 1) + '条守则要求在长任务途中始终保持审慎核验与完整汇报，不得跳步省略任何关键细节。' }))
+  ), { softHint: true }).store, true).store
+  const heavySummary = extractConductSummary(heavy)
+  assert.ok(heavySummary.chars <= MAX_REMINDER_CHARS, '带软提示时也不得超预算：' + heavySummary.chars)
+  assert.ok(heavySummary.text.includes(REMINDER_SOFT_HINT))
+  assert.ok(heavySummary.text.endsWith(REMINDER_TAIL))
 })
 
 test('只取最终生效且去重后的块：标题含守则/边界/底线/硬规则/原则的自定义块也纳入', () => {
@@ -276,7 +302,7 @@ test('摘要不改变 composePersona 的提示词文本，也不把 reminder 配
   const after = composePersona(changed)
   assert.equal(after.text, before.text)
   assert.ok(!after.text.includes('回铃'))
-  assert.equal(extractConductSummary(changed).text, extractConductSummary(store).text, '摘要正文与触发配置无关')
+  assert.equal(extractConductSummary(changed).text, extractConductSummary(store).text, '摘要正文与阈值/总开关等触发配置无关')
 })
 
 // ── renderReminderMessage ────────────────────────────────────────────────────

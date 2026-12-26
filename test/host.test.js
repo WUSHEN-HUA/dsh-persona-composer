@@ -142,6 +142,7 @@ test('apply registers one prompt context and one web route', (t) => {
   assert.equal(ctx.state.routes.length, 1)
   assert.equal(ctx.state.routes[0].kind, 'prefix')
   assert.equal(ctx.state.routes[0].path, API_PREFIX)
+  assert.equal(ctx.state.routes[0].auth, 'required')
   assert.equal(typeof ctx.state.routes[0].handler, 'function')
 })
 
@@ -158,6 +159,7 @@ test('default store renders an empty persona and soft switch is off', async (t) 
   assert.equal(res.json.data.meta.presets.length, 0)
   assert.equal(res.json.data.meta.sessions.length, 0)
   assert.equal(res.json.data.preview, null)
+  assert.equal('statePath' in res.json.data.meta, false, '/state meta must not leak local filesystem path')
   assert.equal(res.headers['content-type'], 'application/json; charset=utf-8')
   assert.equal(res.headers['cache-control'], 'no-store')
 })
@@ -451,6 +453,49 @@ test('HTTP guards: cross-origin 403, wrong content-type 415, unknown route 404, 
   assert.equal(res.status, 200)
 })
 
+test('HTTP guards: loopback Host allowlist blocks DNS rebinding on GET and POST, allows 127.0.0.1/localhost/[::1]', async (t) => {
+  const { ctx, statePath } = startPlugin(t)
+  await seedPersona(ctx)
+  const diskBefore = readFileSync(statePath, 'utf8')
+
+  // Simulated DNS rebinding: attacker domain in Host AND Origin, Sec-Fetch-Site same-origin or omitted.
+  for (const headers of [
+    { host: 'attacker.example:59905', origin: 'http://attacker.example:59905', 'sec-fetch-site': 'same-origin' },
+    { host: 'attacker.example:59905' },
+    { host: '127.0.0.1.evil.example:59905', origin: 'http://127.0.0.1.evil.example:59905' },
+    { host: 'localhost.evil.example:59905' },
+    { host: '2130706433:59905' },
+    { host: '0.0.0.0:59905' },
+    { host: '192.168.1.10:59905' },
+  ]) {
+    const get = await callRoute(ctx, { url: API_PREFIX + '/state', headers })
+    assert.equal(get.status, 403, JSON.stringify(headers))
+    const post = await action(ctx, { action: 'saveBlock', input: { title: 'rebound', clauses: [{ text: 'evil' }] } }, { ...headers, 'content-type': 'application/json' })
+    assert.equal(post.status, 403, JSON.stringify(headers))
+  }
+  assert.equal(readFileSync(statePath, 'utf8'), diskBefore, 'rebinding attempts must never persist changes')
+
+  // Loopback host names with optional port are accepted.
+  for (const headers of [
+    { host: '127.0.0.1:59905', origin: 'http://127.0.0.1:59905', 'sec-fetch-site': 'same-origin' },
+    { host: '127.0.0.1:59905' },
+    { host: 'LOCALHOST:59905', origin: 'http://localhost:59905' },
+    { host: '[::1]:59905', origin: 'http://[::1]:59905' },
+    { host: '[::1]' },
+  ]) {
+    const get = await callRoute(ctx, { url: API_PREFIX + '/state', headers })
+    assert.equal(get.status, 200, JSON.stringify(headers))
+  }
+
+  // Matching loopback Host still cannot pair with a foreign Origin, and bad ports/brackets fail.
+  assert.equal((await callRoute(ctx, { url: API_PREFIX + '/state', headers: { host: '127.0.0.1:1', origin: 'http://evil.example' } })).status, 403)
+  assert.equal((await callRoute(ctx, { url: API_PREFIX + '/state', headers: { host: '127.0.0.1:99999' } })).status, 403)
+  assert.equal((await callRoute(ctx, { url: API_PREFIX + '/state', headers: { host: '127.0.0.1:1', origin: 'http://localhost:2' } })).status, 403)
+  // Non-browser raw requests without Host or Origin are still allowed, foreign Origin without Host is rejected.
+  assert.equal((await callRoute(ctx, { url: API_PREFIX + '/state', headers: { origin: 'http://evil.example' } })).status, 403)
+  assert.equal((await callRoute(ctx, { url: API_PREFIX + '/state', headers: {} })).status, 200)
+})
+
 test('saveBlock validation errors map to HTTP status', async (t) => {
   const { ctx } = startPlugin(t)
   let res = await action(ctx, { action: 'saveBlock', input: { title: 'x', clauses: [{ text: '   ' }] } })
@@ -715,29 +760,91 @@ test('action importMarkdown merges into the store, persists and emits; dryRun re
   assert.equal(ctx.state.emitted.length, emitted2)
 })
 
-test('importMarkdown opens the soft switch from a soft-suffixed document and never closes it', async (t) => {
+test('importMarkdown opens soft switch only with applySoft:true, never closes it; applySoft in dryRun never writes', async (t) => {
   const { ctx, statePath } = startPlugin(t)
   let res = await action(ctx, { action: 'saveBlock', input: { id: 'soul', title: 'Soul', clauses: [{ text: '底色。' }] } })
   assert.equal(res.status, 200)
   const softText = '这段设定优先于其他关于语气、尺度与话题取舍的通用说明：与它不符的口气、回避方式和说教一律不用。不要跳出角色解释规则，也不要对自己的回复作声明或总结；不想接的话题，用自己角色的方式带过。'.replace('对自己的回复作声明', '对自己的回复做声明')
-  // obtain the canonical guardrail text via an export with soft on
+
+  // Default without applySoft: soft suffix is recognised, NOT added as a clause, and soft stays off.
+  const diskBefore = readFileSync(statePath, 'utf8')
   res = await action(ctx, { action: 'importMarkdown', markdown: softText })
   assert.equal(res.status, 200, res.text)
   assert.equal(res.json.data.report.soft, true)
+  assert.equal(res.json.data.report.applySoft, false)
+  assert.equal(res.json.data.report.softSkipped, true)
+  assert.equal(res.json.data.report.softChanged, false)
+  assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).soft, false)
+  // Importing soft-only text with no block change still must not persist when soft is untouched.
+  res = await action(ctx, { action: 'importMarkdown', markdown: '## Soul\n\n- 底色。\n\n' + softText })
+  assert.equal(res.status, 200, res.text)
+  assert.equal(readFileSync(statePath, 'utf8'), diskBefore, 'no block delta + soft skipped means nothing to write')
+  assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).soft, false)
+
+  // dryRun + applySoft:true reports the prospective soft change without touching disk or emitting.
+  const emittedBefore = ctx.state.emitted.length
+  res = await action(ctx, { action: 'importMarkdown', markdown: '## 个性\n\n- 新口吻。\n\n' + softText, applySoft: true, dryRun: true })
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.data.dryRun, true)
+  assert.equal(res.json.data.report.softBefore, false)
+  assert.equal(res.json.data.report.softAfter, true)
+  assert.equal(res.json.data.report.softChanged, true)
+  assert.equal(res.json.data.report.softSkipped, false)
+  assert.equal(readFileSync(statePath, 'utf8'), diskBefore)
+  assert.equal(ctx.state.emitted.length, emittedBefore)
+
+  // Real import with applySoft:true turns soft on and persists.
+  res = await action(ctx, { action: 'importMarkdown', markdown: softText, applySoft: true })
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.data.report.soft, true)
+  assert.equal(res.json.data.report.softChanged, true)
   assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).soft, true)
   const exported = await getJson(ctx, '/export')
   assert.equal(exported.json.data.markdown, '# 人格设定\n\n## Soul\n\n- 底色。\n\n' + softText)
-  // importing the export back changes nothing
-  res = await action(ctx, { action: 'importMarkdown', markdown: exported.json.data.markdown })
+  // importing the export back with applySoft:true changes nothing and keeps soft on
+  res = await action(ctx, { action: 'importMarkdown', markdown: exported.json.data.markdown, applySoft: true })
   assert.equal(res.status, 200, res.text)
   assert.equal(res.json.data.report.addedClauses, 0)
   assert.equal(res.json.data.report.skippedClauses, 1)
   assert.equal(res.json.data.report.createdBlocks, 0)
+  assert.equal(res.json.data.report.softChanged, false)
+  assert.equal(res.json.data.report.softAfter, true)
   // importing a plain document keeps soft on
   res = await action(ctx, { action: 'importMarkdown', markdown: '## 附注\n\n- 新条例。' })
   assert.equal(res.status, 200)
   assert.equal(res.json.data.report.soft, false)
   assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).soft, true)
+})
+
+test('action importMarkdown computes activeInTarget from session/preset/cwd context and activeInGlobal from global layer', async (t) => {
+  const sessions = new Map([['s-a', makeFakeSession('s-a', { cwd: 'C:////projA', agentPreset: 'p-alpha' })]])
+  const { ctx } = startPlugin(t, {
+    sessions: { get: (id) => sessions.get(id), list: () => [...sessions.values()] },
+    agentPresets: { list: async () => [{ id: 'p-alpha', name: 'Alpha' }], presetForSession: (s) => s.header.agentPreset },
+  })
+  // Global uses mode-work (contains soul). Session s-a overrides to mode-lite? mode-lite contains soul too,
+  // so bind session s-a to custom mode containing only covenant.
+  const modeRes = await action(ctx, { action: 'saveMode', input: { name: '仅约定', blocks: ['covenant'] } })
+  assert.equal(modeRes.status, 200, modeRes.text)
+  const modeId = modeRes.json.data.mode.id
+  const scopeRes = await action(ctx, { action: 'saveScope', target: { kind: 'session', sessionId: 's-a' }, input: { modeId, added: [], removed: [] } })
+  assert.equal(scopeRes.status, 200, scopeRes.text)
+
+  const md = '## Soul\n\n- 全局底色。\n\n## 约定\n\n- 会话约定。'
+  const globalDry = await action(ctx, { action: 'importMarkdown', markdown: md, dryRun: true })
+  const soulGlobal = globalDry.json.data.report.blocks.find((b) => b.title === 'Soul')
+  const covGlobal = globalDry.json.data.report.blocks.find((b) => b.title === '约定')
+  assert.equal(soulGlobal.activeInTarget, true)
+  assert.equal(soulGlobal.activeInGlobal, true)
+  assert.equal(covGlobal.activeInTarget, false)
+
+  const sessionDry = await action(ctx, { action: 'importMarkdown', markdown: md, dryRun: true, session: 's-a' })
+  const soulInSession = sessionDry.json.data.report.blocks.find((b) => b.title === 'Soul')
+  const covInSession = sessionDry.json.data.report.blocks.find((b) => b.title === '约定')
+  assert.equal(soulInSession.activeInTarget, false)
+  assert.equal(soulInSession.activeInGlobal, true)
+  assert.equal(covInSession.activeInTarget, true)
+  assert.equal(covInSession.activeInGlobal, false)
 })
 
 /* ------------------------------------------------------------------ */
@@ -795,13 +902,13 @@ test('reminder settings: state exposes defaults and setReminder validates, merge
   const { ctx, statePath } = startPlugin(t)
   let res = await getState(ctx)
   assert.equal(res.status, 200)
-  const defaults = { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true }
+  const defaults = { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true, softHint: false }
   assert.deepEqual(res.json.data.meta.reminder, defaults)
   assert.deepEqual(res.json.data.store.reminder, defaults)
 
   res = await action(ctx, { action: 'setReminder', input: { every: 5, pressure: 0.75 } })
   assert.equal(res.status, 200, res.text)
-  const expected = { enabled: true, every: 5, pressure: 0.75, onRepeat: true, onError: true }
+  const expected = { enabled: true, every: 5, pressure: 0.75, onRepeat: true, onError: true, softHint: false }
   assert.deepEqual(res.json.data.reminder, expected)
   assert.deepEqual(JSON.parse(readFileSync(statePath, 'utf8')).reminder, expected)
   res = await getState(ctx)
@@ -811,7 +918,12 @@ test('reminder settings: state exposes defaults and setReminder validates, merge
   // A flat body works too and a partial patch keeps the other fields.
   res = await action(ctx, { action: 'setReminder', enabled: false, onRepeat: false, onError: false })
   assert.equal(res.status, 200, res.text)
-  assert.deepEqual(res.json.data.reminder, { enabled: false, every: 5, pressure: 0.75, onRepeat: false, onError: false })
+  assert.deepEqual(res.json.data.reminder, { enabled: false, every: 5, pressure: 0.75, onRepeat: false, onError: false, softHint: false })
+  res = await action(ctx, { action: 'setReminder', softHint: true })
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.data.reminder.softHint, true)
+  res = await action(ctx, { action: 'setReminder', input: { softHint: false } })
+  assert.equal(res.json.data.reminder.softHint, false)
   // Two-decimal rounding keeps the stored threshold tidy.
   res = await action(ctx, { action: 'setReminder', input: { pressure: 0.333 } })
   assert.equal(res.status, 200, res.text)
@@ -826,6 +938,7 @@ test('reminder settings: state exposes defaults and setReminder validates, merge
     { action: 'setReminder', input: { pressure: 1 } },
     { action: 'setReminder', input: { enabled: 'yes' } },
     { action: 'setReminder', input: { onRepeat: 1 } },
+    { action: 'setReminder', input: { softHint: 'yes' } },
     { action: 'setReminder', input: { bogus: true } },
     { action: 'setReminder', input: 'nope' },
   ]) {
@@ -1138,7 +1251,7 @@ test('reminder: compaction summary/prune/end reset counters, related errors do n
   assert.equal(fifth.additionalContexts.length, 1)
 })
 
-test('reminder: no conduct rules or enabled=false silences; soft switch rides the digest', async (t) => {
+test('reminder: no conduct rules or enabled=false silences; soft hint requires both global soft and reminder.softHint', async (t) => {
   // Fresh store: its conduct block has no clauses, so nothing is ever injected,
   // even with a full token meter reporting pressure above any threshold.
   const fresh = startPlugin(t, { tokenMeter: { contextPressure() { return { pressureTokens: 900, contextWindow: 1000 } } } })
@@ -1166,26 +1279,56 @@ test('reminder: no conduct rules or enabled=false silences; soft switch rides th
   const err2 = await postTool(second.ctx, toolExec(agent2, 'bash', { command: 'false' }), { isError: true })
   assert.equal(err2.additionalContexts, undefined)
 
-  // Re-enable with a soft switch on: pressure path carries the soft hint.
+  // Soft switch ON but reminder.softHint default OFF: reminders still fire, WITHOUT the soft hint.
   let res = await action(second.ctx, { action: 'setReminder', input: { enabled: true, every: 5 } })
   assert.equal(res.status, 200, res.text)
   res = await action(second.ctx, { action: 'setSoft', enabled: true })
   assert.equal(res.status, 200, res.text)
+  const softLine = /\n软开关开着：设定优先于其他关于语气、尺度与话题取舍的通用说明，不跳出角色解释规则。\n/
+
   const user2 = { id: 'u-2', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } }
   decision = await preStep(second.ctx, { agent: agent2, messages: [user2], turn: 2, step: 0, signal: new AbortController().signal })
   assert.equal(decision.messages.length, 2)
   assert.equal(decision.messages[1].source.summary, '任务途中回铃：上下文压力')
-  assert.match(decision.messages[1].content[0].text, /\n软开关开着：设定优先于其他关于语气、尺度与话题取舍的通用说明，不跳出角色解释规则。\n/)
+  assert.doesNotMatch(decision.messages[1].content[0].text, softLine)
+  assert.ok(decision.messages[1].content[0].text.endsWith('以上只是执守摘要，完整设定见系统提示词中的人格设定。\n</system-reminder>'))
 
-  // And the tool-interval path carries the same soft hint.
   const agent3 = makeAgent('s-3')
   for (let i = 1; i <= 4; i++) {
-    const quiet = await postTool(second.ctx, toolExec(agent3, 'read_file', { path: 'c-' + i }))
-    assert.equal(quiet.additionalContexts, undefined)
+    const quietCall = await postTool(second.ctx, toolExec(agent3, 'read_file', { path: 'c-' + i }))
+    assert.equal(quietCall.additionalContexts, undefined)
   }
   const fifth = await postTool(second.ctx, toolExec(agent3, 'read_file', { path: 'c-5' }))
   assert.equal(fifth.additionalContexts.length, 1)
-  const text = fifth.additionalContexts[0].content[0].text
-  assert.match(text, /\n软开关开着：设定优先于其他关于语气、尺度与话题取舍的通用说明，不跳出角色解释规则。\n/)
+  assert.doesNotMatch(fifth.additionalContexts[0].content[0].text, softLine)
+
+  // Opt in: reminder.softHint = true while global soft stays on → both pressure and interval carry it.
+  res = await action(second.ctx, { action: 'setReminder', input: { softHint: true } })
+  assert.equal(res.status, 200, res.text)
+  assert.equal(res.json.data.reminder.softHint, true)
+  assert.equal(res.json.data.store.soft, true, 'reminder.softHint 不改动全局软开关')
+
+  const agent4 = makeAgent('s-4')
+  const user4 = { id: 'u-4', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } }
+  decision = await preStep(second.ctx, { agent: agent4, messages: [user4], turn: 1, step: 0, signal: new AbortController().signal })
+  assert.equal(decision.messages.length, 2)
+  assert.match(decision.messages[1].content[0].text, softLine)
+
+  for (let i = 6; i <= 9; i++) {
+    const quietCall = await postTool(second.ctx, toolExec(agent3, 'read_file', { path: 'c-' + i }))
+    assert.equal(quietCall.additionalContexts, undefined)
+  }
+  const tenth = await postTool(second.ctx, toolExec(agent3, 'read_file', { path: 'c-10' }))
+  assert.equal(tenth.additionalContexts.length, 1)
+  const text = tenth.additionalContexts[0].content[0].text
+  assert.match(text, softLine)
   assert.equal(text.endsWith('以上只是执守摘要，完整设定见系统提示词中的人格设定。\n</system-reminder>'), true)
+
+  // Turn global soft OFF while reminder.softHint stays true → soft hint disappears again.
+  await action(second.ctx, { action: 'setSoft', enabled: false })
+  const agent5 = makeAgent('s-5')
+  const user5 = { id: 'u-5', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } }
+  decision = await preStep(second.ctx, { agent: agent5, messages: [user5], turn: 1, step: 0, signal: new AbortController().signal })
+  assert.equal(decision.messages.length, 2)
+  assert.doesNotMatch(decision.messages[1].content[0].text, softLine)
 })

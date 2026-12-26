@@ -136,6 +136,13 @@ test('previewQuery / previewOptions / targetAvailable / presetRows / sourceLabel
   assert.equal(T.previewQuery('project:unknown-key', store, meta), 'cwd=unknown-key')
   assert.equal(T.previewQuery('bogus', store, meta), '')
 
+  // previewQueryBody：转成 importMarkdown 的 session/preset/cwd 字段
+  assert.deepEqual(T.previewQueryBody(''), {})
+  assert.deepEqual(T.previewQueryBody(undefined), {})
+  assert.deepEqual(T.previewQueryBody('session=s%201'), { session: 's 1' })
+  assert.deepEqual(T.previewQueryBody('cwd=C%3A%5Ca%20b'), { cwd: 'C:\\a b' })
+  assert.deepEqual(T.previewQueryBody('preset=p%2F1&cwd='), { preset: 'p/1' })
+
   const options = T.previewOptions(store, meta)
   assert.deepEqual(options.sessions.map((o) => o.value), ['session:s-1', 'session:s-2'])
   assert.equal(options.sessions[0].label, '会话一')
@@ -182,12 +189,17 @@ test('readJson：解包 {ok,data}、HTTP 错误带 status、坏 JSON 与空响�
 })
 
 test('reminderSaved / reminderDraftOf / parseReminderDraft：默认回落、百分比换算与整数边界', () => {
-  assert.deepEqual(T.REMINDER_DEFAULTS, { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true })
+  assert.deepEqual(T.REMINDER_DEFAULTS, { enabled: true, every: 8, pressure: 0.6, onRepeat: true, onError: true, softHint: false })
   assert.deepEqual(T.reminderSaved(undefined), T.REMINDER_DEFAULTS)
   assert.deepEqual(T.reminderSaved('bad'), T.REMINDER_DEFAULTS)
   // 越界/非整数的字段逐个回落默认值，合法字段原样保留
   assert.deepEqual(T.reminderSaved({ enabled: false, every: 4, pressure: 0.35, onRepeat: true, onError: false }),
-    { enabled: false, every: 8, pressure: 0.35, onRepeat: true, onError: false })
+    { enabled: false, every: 8, pressure: 0.35, onRepeat: true, onError: false, softHint: false })
+  // softHint 默认关：只有显式 true 才为真，缺失或脏值一律回 false
+  assert.equal(T.reminderSaved({ softHint: true }).softHint, true)
+  assert.equal(T.reminderSaved({ softHint: 'true' }).softHint, false)
+  assert.equal(T.reminderSaved({ softHint: 1 }).softHint, false)
+  assert.equal(T.reminderSaved({ softHint: false }).softHint, false)
   assert.equal(T.reminderSaved({ every: 5.5 }).every, 8)
   assert.equal(T.reminderSaved({ every: 13 }).every, 8)
   assert.equal(T.reminderSaved({ pressure: 0.29 }).pressure, 0.6)
@@ -195,14 +207,14 @@ test('reminderSaved / reminderDraftOf / parseReminderDraft：默认回落、百�
   assert.equal(T.reminderSaved({ pressure: 0.3 }).pressure, 0.3)
   assert.equal(T.reminderSaved({ pressure: 0.9 }).pressure, 0.9)
   // 草稿：阈值转成整数百分比字符串；0.35 这类两位小数不因浮点误差掉一格
-  assert.deepEqual(T.reminderDraftOf({ enabled: false, every: 12, pressure: 0.35, onRepeat: false, onError: true }),
-    { enabled: false, every: '12', pressure: '35', onRepeat: false, onError: true })
-  assert.deepEqual(T.reminderDraftOf(undefined), { enabled: true, every: '8', pressure: '60', onRepeat: true, onError: true })
+  assert.deepEqual(T.reminderDraftOf({ enabled: false, every: 12, pressure: 0.35, onRepeat: false, onError: true, softHint: true }),
+    { enabled: false, every: '12', pressure: '35', onRepeat: false, onError: true, softHint: true })
+  assert.deepEqual(T.reminderDraftOf(undefined), { enabled: true, every: '8', pressure: '60', onRepeat: true, onError: true, softHint: false })
   // 解析成功：去掉首尾空白、前导零按整数处理，压力由百分比映射为小数
-  const ok = T.parseReminderDraft({ enabled: true, every: ' 05 ', pressure: '90', onRepeat: false, onError: true })
+  const ok = T.parseReminderDraft({ enabled: true, every: ' 05 ', pressure: '90', onRepeat: false, onError: true, softHint: true })
   assert.deepEqual({ ok: ok.ok, invalid: ok.invalid, value: ok.value }, {
     ok: true, invalid: {},
-    value: { enabled: true, every: 5, pressure: 0.9, onRepeat: false, onError: true },
+    value: { enabled: true, every: 5, pressure: 0.9, onRepeat: false, onError: true, softHint: true },
   })
   assert.equal(ok.value.pressure * 100, 90)
   for (const bad of ['', ' ', '4', '13', '8.5', 'abc', '-5', '1e1', 'Infinity']) {
@@ -216,8 +228,8 @@ test('reminderSaved / reminderDraftOf / parseReminderDraft：默认回落、百�
     assert.deepEqual(parsed.invalid, { pressure: true }, 'pressure=' + JSON.stringify(bad))
   }
   assert.deepEqual(T.parseReminderDraft({ enabled: false, every: 'x', pressure: 'y', onRepeat: false, onError: false }).invalid, { every: true, pressure: true })
-  // 布尔字段缺失时按默认开启，向下取反只认显式的 false
-  assert.deepEqual(T.parseReminderDraft({}).value, { enabled: true, every: NaN, pressure: NaN, onRepeat: true, onError: true })
+  // enabled/onRepeat/onError 缺失时默认开启；softHint 缺失时默认关闭（只认显式 true）
+  assert.deepEqual(T.parseReminderDraft({}).value, { enabled: true, every: NaN, pressure: NaN, onRepeat: true, onError: true, softHint: false })
 })
 
 // ────────────────────────────────────────────────────────────────────────────

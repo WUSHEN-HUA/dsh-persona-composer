@@ -214,10 +214,11 @@ test('导入：同名板块合并（保留原条例与启用状态），未知�
   assert.notEqual(first.store, store)
   assert.deepEqual(first.report, {
     blocks: [
-      { id: 'personality', title: '个性', action: 'merged', added: 1, skipped: 1, removed: 0, kept: 2, total: 3 },
-      { id: first.store.blocks.find((b) => b.title === '新板块').id, title: '新板块', action: 'created', added: 2, skipped: 0, removed: 0, kept: 0, total: 2 },
+      { id: 'personality', title: '个性', action: 'merged', builtin: true, added: 1, skipped: 1, removed: 0, kept: 2, total: 3, activeInGlobal: true, activeInTarget: true },
+      { id: first.store.blocks.find((b) => b.title === '新板块').id, title: '新板块', action: 'created', builtin: false, added: 2, skipped: 0, removed: 0, kept: 0, total: 2, activeInGlobal: false, activeInTarget: false },
     ],
-    createdBlocks: 1, updatedBlocks: 1, addedClauses: 3, skippedClauses: 1, removedClauses: 0, soft: false,
+    createdBlocks: 1, updatedBlocks: 1, addedClauses: 3, skippedClauses: 1, removedClauses: 0,
+    soft: false, applySoft: false, softBefore: false, softAfter: false, softChanged: false, softSkipped: false,
   })
   const personality = first.store.blocks.find((b) => b.id === 'personality')
   assert.deepEqual(personality.clauses.map((c) => ({ text: c.text, enabled: c.enabled })), [
@@ -239,8 +240,8 @@ test('导入：同名板块合并（保留原条例与启用状态），未知�
   assert.equal(second.report.skippedClauses, 4)
   assert.equal(second.report.blocks[0].action, 'unchanged')
   assert.equal(second.report.blocks[1].action, 'unchanged')
-  assert.deepEqual(second.report.blocks[0], { id: 'personality', title: '个性', action: 'unchanged', added: 0, skipped: 2, removed: 0, kept: 3, total: 3 })
-  assert.deepEqual(second.report.blocks[1], { id: first.report.blocks[1].id, title: '新板块', action: 'unchanged', added: 0, skipped: 2, removed: 0, kept: 2, total: 2 })
+  assert.deepEqual(second.report.blocks[0], { id: 'personality', title: '个性', action: 'unchanged', builtin: true, added: 0, skipped: 2, removed: 0, kept: 3, total: 3, activeInGlobal: true, activeInTarget: true })
+  assert.deepEqual(second.report.blocks[1], { id: first.report.blocks[1].id, title: '新板块', action: 'unchanged', builtin: false, added: 0, skipped: 2, removed: 0, kept: 2, total: 2, activeInGlobal: false, activeInTarget: false })
 })
 
 test('导入：文档内同名板块（不区分大小写）与重复条例合并到同一块', () => {
@@ -274,7 +275,7 @@ test('导入 replace：同签名条例保留 id 与 enabled，新增的启用，
   const md = '## 个性\n\n- 保留但停用。\n- 新来的。\n- 保留并启用。'
   const { store: next, report } = importPersonaMarkdown(store, { markdown: md, replace: true })
   assert.deepEqual(report.blocks, [
-    { id: 'personality', title: '个性', action: 'replaced', added: 1, skipped: 0, removed: 1, kept: 2, total: 3 },
+    { id: 'personality', title: '个性', action: 'replaced', builtin: true, added: 1, skipped: 0, removed: 1, kept: 2, total: 3, activeInGlobal: true, activeInTarget: true },
   ])
   assert.equal(report.addedClauses, 1)
   assert.equal(report.removedClauses, 1)
@@ -301,19 +302,35 @@ test('导入 replace：同签名条例保留 id 与 enabled，新增的启用，
   assert.deepEqual(fresh.store.blocks.find((b) => b.title === '全新的块').clauses.map((c) => c.text), ['一', '二'])
 })
 
-test('软开关：带后缀的文档打开 soft，纯软文档只开开关；导入从不关闭 soft；软文本不会变成条例', () => {
+test('软开关：默认不因导入打开，仅 applySoft:true 打开；从不关闭 soft；软文本不会变成条例', () => {
   let store = createDefaultStore()
   store = saveBlock(store, { id: 'soul', title: 'Soul', clauses: [{ text: '底色。' }] }).store
 
-  // 带 SOFT_TEXT 后缀
-  const withSoft = importPersonaMarkdown(store, { markdown: '## 个性\n\n- 一句。\n\n' + SOFT_TEXT + '\n' })
-  assert.equal(withSoft.report.soft, true)
-  assert.equal(withSoft.store.soft, true)
-  assert.deepEqual(withSoft.store.blocks.find((b) => b.id === 'personality').clauses.map((c) => c.text), ['一句。'])
-  assert.equal(JSON.stringify(withSoft.store.blocks).includes('这段设定优先于'), false, '软文本绝不进入板块')
+  // 默认（未显式 applySoft）带 SOFT_TEXT 后缀：识别为软文本、不进条例，但不打开软开关
+  const skippedSoft = importPersonaMarkdown(store, { markdown: '## 个性\n\n- 一句。\n\n' + SOFT_TEXT + '\n' })
+  assert.equal(skippedSoft.report.soft, true)
+  assert.equal(skippedSoft.report.applySoft, false)
+  assert.equal(skippedSoft.report.softSkipped, true)
+  assert.equal(skippedSoft.report.softChanged, false)
+  assert.equal(skippedSoft.report.softAfter, false)
+  assert.equal(skippedSoft.store.soft, false)
+  assert.deepEqual(skippedSoft.store.blocks.find((b) => b.id === 'personality').clauses.map((c) => c.text), ['一句。'])
+  assert.equal(JSON.stringify(skippedSoft.store.blocks).includes('这段设定优先于'), false, '软文本绝不进入板块')
+  // 即使库内 soft 原本开着，applySoft 未开也不会把它关掉
+  assert.equal(importPersonaMarkdown(skippedSoft.store, { markdown: SOFT_TEXT, applySoft: true }).store.soft, true)
 
-  // 纯软文档：只开开关，不新建板块、不动条例
-  const softOnly = importPersonaMarkdown(store, { markdown: SOFT_TEXT })
+  // 显式 applySoft: true：带 SOFT_TEXT 后缀打开软开关
+  const withSoft = importPersonaMarkdown(store, { markdown: '## 个性\n\n- 一句。\n\n' + SOFT_TEXT + '\n', applySoft: true })
+  assert.equal(withSoft.report.soft, true)
+  assert.equal(withSoft.report.applySoft, true)
+  assert.equal(withSoft.report.softSkipped, false)
+  assert.equal(withSoft.report.softBefore, false)
+  assert.equal(withSoft.report.softAfter, true)
+  assert.equal(withSoft.report.softChanged, true)
+  assert.equal(withSoft.store.soft, true)
+
+  // 纯软文档 + applySoft: true：只开开关，不新建板块、不动条例
+  const softOnly = importPersonaMarkdown(store, { markdown: SOFT_TEXT, applySoft: true })
   assert.equal(softOnly.store.soft, true)
   assert.equal(softOnly.report.soft, true)
   assert.equal(softOnly.report.blocks.length, 0)
@@ -338,6 +355,38 @@ test('软开关：带后缀的文档打开 soft，纯软文档只开开关；导
   assert.equal(round.store.soft, true)
   assert.equal(round.report.soft, false)
   assert.deepEqual(round.store.blocks.find((b) => b.title === '附注').clauses.map((c) => c.text), [SOFT_TEXT, '另一条。'])
+})
+
+test('导入报告 activeInTarget / activeInGlobal：按传入 query 作用域判断板块是否已在生效组合中', () => {
+  // 全局用简易模式（含 personality，不含 conduct）；某会话私有绑定自定义模式（只含 conduct）
+  let store = createDefaultStore()
+  store = saveScope(store, { kind: 'global' }, { modeId: 'mode-lite', added: [], removed: [] }).store
+  const createdMode = saveMode(store, { name: '仅守则', description: '', blocks: ['conduct'] })
+  store = saveScope(createdMode.store, { kind: 'session', sessionId: 's-1' }, { modeId: createdMode.mode.id, added: [], removed: [] }).store
+  const md = '## 个性\n\n- 口吻一句。\n\n## 约定\n\n- 长期约定一句。\n\n## 全新板块\n\n- 新块一句。'
+
+  const globalRes = importPersonaMarkdown(store, { markdown: md })
+  const byTitle = (res, title) => res.report.blocks.find((b) => b.title === title)
+  // 未传 query 时 activeInTarget 回落为全局默认：personality 在 mode-lite 中，covenant 不在
+  assert.equal(byTitle(globalRes, '个性').activeInTarget, true)
+  assert.equal(byTitle(globalRes, '个性').activeInGlobal, true)
+  assert.equal(byTitle(globalRes, '约定').activeInTarget, false)
+  assert.equal(byTitle(globalRes, '约定').activeInGlobal, false)
+  assert.equal(byTitle(globalRes, '全新板块').activeInTarget, false)
+
+  // 指定会话 s-1（仅含 conduct）：personality 与 covenant 在该会话都不启用，即使 personality 在全局启用
+  const sessionRes = importPersonaMarkdown(store, { markdown: md, query: { sessionId: 's-1' } })
+  assert.equal(byTitle(sessionRes, '个性').activeInTarget, false)
+  assert.equal(byTitle(sessionRes, '个性').activeInGlobal, true, 'activeInGlobal 始终反映全局层')
+  assert.equal(byTitle(sessionRes, '约定').activeInTarget, false)
+
+  assert.equal(byTitle(sessionRes, '个性').action, 'merged')
+  // applySoft 开启且库内 soft 已开时，softChanged 为 false 且不会关闭
+  const softAlready = importPersonaMarkdown(Object.assign({}, store, { soft: true }), { markdown: md + '\n\n' + SOFT_TEXT, applySoft: true })
+  assert.equal(softAlready.report.softBefore, true)
+  assert.equal(softAlready.report.softAfter, true)
+  assert.equal(softAlready.report.softChanged, false)
+  assert.equal(softAlready.store.soft, true)
 })
 
 // ── 解析器的容忍度与边界 ─────────────────────────────────────────────────────
@@ -433,8 +482,9 @@ test('importPersonaMarkdown 校验输入：缺 markdown/非字符串/空串都�
   const same = importPersonaMarkdown(filled, { markdown: '# 人格设定\n\n## Soul\n\n- 底色。' })
   assert.equal(same.store, filled)
   assert.deepEqual(same.report, {
-    blocks: [{ id: 'soul', title: 'Soul', action: 'unchanged', added: 0, skipped: 1, removed: 0, kept: 1, total: 1 }],
-    createdBlocks: 0, updatedBlocks: 0, addedClauses: 0, skippedClauses: 1, removedClauses: 0, soft: false,
+    blocks: [{ id: 'soul', title: 'Soul', action: 'unchanged', builtin: true, added: 0, skipped: 1, removed: 0, kept: 1, total: 1, activeInGlobal: true, activeInTarget: true }],
+    createdBlocks: 0, updatedBlocks: 0, addedClauses: 0, skippedClauses: 1, removedClauses: 0,
+    soft: false, applySoft: false, softBefore: false, softAfter: false, softChanged: false, softSkipped: false,
   })
   // replace 只对已知板块「缺失的条例」计数，不会动未提及的其它板块
   const replaced = importPersonaMarkdown(filled, { markdown: '## Soul\n\n- 新的底色。', replace: true })
