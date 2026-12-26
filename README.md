@@ -2,7 +2,7 @@
 
 为 DeepSeek Harness（DSH）提供可组合人格的插件：把人格拆成板块与条例，按全局、项目、会话三层编排注入内容，每次组装系统提示词时重新计算，只把最终命中的设定交给模型；另可在长任务途中按阈值追加一条执守摘要回铃。
 
-包名 `dsh-persona-composer`，版本 `0.2.0`，由 Host 侧（`lib/index.js`、`lib/model.js`）和客户端设置面板（`lib/client.js`）两部分组成。包未发布到 npm；`private: true` 仅用于本地 bundle 安装，不用于公开发布。
+包名 `dsh-persona-composer`，版本 `0.3.0`，由 Host 侧（`lib/index.js`、`lib/model.js`）和客户端设置面板（`lib/client.js`）两部分组成。包未发布到 npm；`private: true` 仅用于本地 bundle 安装，不用于公开发布。
 
 ## 功能特性
 
