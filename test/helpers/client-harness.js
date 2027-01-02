@@ -1,13 +1,12 @@
 // 浏览器半侧的测试底座（不是测试文件，不被 *.test.js 匹配）：
 //   - 用 Node 里已安装的 react / react-test-renderer 跑真实的 client.js；
-//   - 把 window.fetch 桥接到真实宿主 PersonaHost 的 HTTP handler 上，
-//     所以界面发出的每个请求都会经过真实的校验、落盘和 store 更新。
+//   - 将 RemoteResult 接口接到真实宿主 Service，以 owner 调用视图运行真实校验与持久化。
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { Readable } from 'node:stream'
+import { Context } from '@deepseek-ai/cordis'
 
 import { apply as applyHost } from '../../lib/index.js'
 
@@ -18,7 +17,6 @@ export const React = require('react')
 export const TestRenderer = require('react-test-renderer')
 export const { act } = TestRenderer
 export const h = React.createElement
-export const HOST = 'localhost:59905'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -49,54 +47,23 @@ export async function loadClient() {
   return cached
 }
 
-function makeCtx(services) {
-  const state = { routes: [], effects: [], contexts: [], listeners: new Map() }
-  return {
-    state,
-    get(name) { return services[name] },
-    on(event, fn) {
-      if (!state.listeners.has(event)) state.listeners.set(event, [])
-      state.listeners.get(event).push(fn)
-      return () => {}
-    },
-    emit(event, payload) {
-      for (const fn of state.listeners.get(event) ?? []) fn(payload)
-    },
-    effect(fn, label) {
-      state.effects.push(label)
-      const dispose = fn()
-      return () => { if (typeof dispose === 'function') dispose() }
-    },
-    systemPrompt: {
-      context(entry) {
-        state.contexts.push(entry)
-        return () => {
-          const index = state.contexts.indexOf(entry)
-          if (index >= 0) state.contexts.splice(index, 1)
-        }
-      },
-    },
-    webServer: {
-      register(route) {
-        state.routes.push(route)
-        return () => {}
-      },
-    },
-  }
-}
-
 /**
- * 起一个真实宿主（真实临时 statePath），返回一个 fetch 实现。
- * requests 记录浏览器半侧发出的每一次请求，方便断言「界面到底提交了什么」。
+ * 起一个真实业务 Service（用临时 statePath），并记录每次客户端调用的参数。
  */
-export function startHost(t, options = {}) {
+export async function startHost(t, options = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'persona-composer-client-'))
+  const ctx = new Context()
+  t.after(async () => {
+    await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
   const statePath = path.join(dir, 'store.json')
   if (options.store) writeFileSync(statePath, typeof options.store === 'string' ? options.store : JSON.stringify(options.store))
   const sessions = new Map()
   sessions.set('s-live', { header: { id: 's-live', title: '在聊的会话', cwd: 'C:\\work\\proj', agentPreset: 'p-alpha' } })
   for (const extra of options.extraSessions ?? []) sessions.set(extra.header.id, extra)
   const services = {
+    systemPrompt: { context: () => () => {} },
     sessions: { get: (id) => sessions.get(id), list: () => [...sessions.values()] },
     agentPresets: {
       list: async () => options.presets ?? [{ id: 'p-alpha', name: 'Alpha', description: '测试预设' }],
@@ -104,54 +71,29 @@ export function startHost(t, options = {}) {
     },
     workspaceRegistry: { archivedSessionIds: options.archived ?? [], list: async () => [] },
   }
-  const ctx = makeCtx(services)
-  applyHost(ctx, { statePath })
-  if (ctx.state.routes.length !== 1) throw new Error('宿主应只注册一条 /api/persona-composer 路由')
-  const route = ctx.state.routes[0]
+  await ctx.plugin((scope) => {
+    for (const [name, service] of Object.entries(services)) scope.provide(name, service)
+  })
+  await ctx.plugin({ inject: ['systemPrompt'], apply: applyHost }, { statePath })
+  const api = ctx.extend({ invocation: { peer: { principal: { kind: 'owner' } } } }).get('personaComposer')
   const requests = []
 
-  async function dispatch(url, init = {}) {
-    const target = new URL(url, 'http://' + HOST)
-    const method = String(init.method || 'GET').toUpperCase()
-    const body = init.body === undefined || init.body === null ? undefined : String(init.body)
-    requests.push({
-      method,
-      url: target.pathname + target.search,
-      path: target.pathname,
-      body: body === undefined ? undefined : JSON.parse(body),
-    })
-    const req = Readable.from(body === undefined ? [] : [Buffer.from(body, 'utf8')])
-    req.method = method
-    req.url = target.pathname + target.search
-    req.headers = { host: target.host, ...(init.headers || {}) }
-    let status = 0
-    let payload = ''
-    const res = {
-      writeHead(code) { status = code },
-      end(bytes) {
-        payload = bytes === undefined ? '' : Buffer.isBuffer(bytes) ? bytes.toString('utf8') : String(bytes)
-      },
-    }
-    await route.handler(req, res)
-    return { ok: status >= 200 && status < 300, status, text: async () => payload }
+  async function dispatch(method, param) {
+    const data = structuredClone(param)
+    requests.push(method === 'action' ? { method, body: data } : { method, query: data })
+    try { return { ok: true, value: await api[method](data) } }
+    catch (error) { return { ok: false, error } }
   }
-
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  return { dir, statePath, requests, fetch: (url, init) => dispatch(url, init), ctx, sessions, services }
-}
-
-/** 安装一个全局 fetch，测试结束后恢复。 */
-export function installFetch(t, impl) {
-  const previous = globalThis.fetch
-  globalThis.fetch = impl
-  t.after(() => { globalThis.fetch = previous })
+  const remote = Object.fromEntries(['getState', 'preview', 'action']
+    .map((method) => [method, (param) => dispatch(method, param)]))
+  return { dir, statePath, requests, remote, ctx, sessions, services }
 }
 
 export async function settle(ms = 30) {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)) })
 }
 
-/** 在 act 里执行一段交互并等异步刷新（POST → GET /state → 预览…）落定。 */
+/** 在 act 里执行交互并等异步刷新（action → getState → preview…）落定。 */
 export async function interact(fn, ms = 30) {
   await act(async () => {
     await fn()
@@ -231,7 +173,7 @@ export function findAllButtons(root, text) {
   return allByText(root, text, 'button')
 }
 
-/** 等测试里某次真实 POST 落盘：直接读 statePath。 */
+/** 校验真实操作已落盘：直接读 statePath。 */
 export function readStore(fs, statePath) {
   return JSON.parse(fs.readFileSync(statePath, 'utf8'))
 }

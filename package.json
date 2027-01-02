@@ -1,27 +1,31 @@
 {
   "name": "dsh-persona-composer",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "Compose one DSH persona from reusable blocks and clauses, layered across global, project and session scopes, with modes, preset bindings and a live prompt preview.",
+  "description": "Compose one DSH persona from reusable blocks and clauses, layered across global, project and session scopes, with modes, preset bindings, Markdown import/export, mid-task reminders and a live prompt preview.",
   "keywords": ["dsh", "dsh-plugin", "persona", "system-prompt", "settings"],
   "author": "WUSHEN-HUA",
   "repository": { "type": "git", "url": "https://github.com/WUSHEN-HUA/dsh-persona-composer.git" },
   "homepage": "https://github.com/WUSHEN-HUA/dsh-persona-composer#readme",
   "bugs": { "url": "https://github.com/WUSHEN-HUA/dsh-persona-composer/issues" },
-  "engines": { "node": ">=20.3.0" },
+  "engines": { "node": "^24.22.3 || >=26.13.1", "dsh": "^0.4.0-alpha.1" },
   "main": "lib/index.js",
   "scripts": { "test": "node --test --test-isolation=none test/*.test.js" },
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./typert": "./lib/typert.host.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["lib", "locale", "docs", "icon.svg", "cordis.patch.yml", "README.md", "LICENSE"],
+  "files": ["lib", "locale", "docs", "assets", "icon.svg", "cordis.patch.yml", "README.md", "LICENSE"],
+  "dependencies": {
+    "@deepseek-ai/dsh-typert-protocol": "0.4.0-rc.2"
+  },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/cordis": "~4.3.0",
     "react": "^18.3.1"
   },
   "devDependencies": {
@@ -30,7 +34,7 @@
   },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
-    "client": { "platform": "web", "inject": [], "external": ["react"] }
+    "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-api-gateway"], "external": ["react"] }
   },
   "license": "MIT"
 }
